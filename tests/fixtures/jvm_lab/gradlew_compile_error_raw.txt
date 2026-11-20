@@ -1,0 +1,51 @@
+
+> Task :compileJava FAILED
+D:\Project\Proposals\java-fixture-lab\src\main\java\com\example\lab\order\OrderSummary.java:9: error: cannot find symbol
+		return lines.length;
+		            ^
+  symbol:   variable length
+  location: variable lines of type List<String>
+D:\Project\Proposals\java-fixture-lab\src\main\java\com\example\lab\order\OrderSummary.java:13: error: cannot find symbol
+		String label = formatLabel(orderId);
+		               ^
+  symbol:   method formatLabel(long)
+  location: class OrderSummary
+D:\Project\Proposals\java-fixture-lab\src\main\java\com\example\lab\order\OrderSummary.java:18: error: incompatible types: long cannot be converted to String
+		String sum = 0L;
+		             ^
+D:\Project\Proposals\java-fixture-lab\src\main\java\com\example\lab\order\OrderSummary.java:22: error: incompatible types: String cannot be converted to long
+		return sum;
+		       ^
+4 errors
+
+[Incubating] Problems report is available at: file:///D:/Project/Proposals/java-fixture-lab/build/reports/problems/problems-report.html
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':compileJava'.
+> Compilation failed; see the compiler output below.
+  D:\Project\Proposals\java-fixture-lab\src\main\java\com\example\lab\order\OrderSummary.java:18: error: incompatible types: long cannot be converted to String
+  		String sum = 0L;
+  		             ^
+  D:\Project\Proposals\java-fixture-lab\src\main\java\com\example\lab\order\OrderSummary.java:22: error: incompatible types: String cannot be converted to long
+  		return sum;
+  		       ^
+  D:\Project\Proposals\java-fixture-lab\src\main\java\com\example\lab\order\OrderSummary.java:9: error: cannot find symbol
+  		return lines.length;
+  		            ^
+    symbol:   variable length
+    location: variable lines of type List<String>
+  D:\Project\Proposals\java-fixture-lab\src\main\java\com\example\lab\order\OrderSummary.java:13: error: cannot find symbol
+  		String label = formatLabel(orderId);
+  		               ^
+    symbol:   method formatLabel(long)
+    location: class OrderSummary
+  4 errors
+
+* Try:
+> Check your code and dependencies to fix the compilation error(s)
+> Run with --scan to get full insights.
+
+BUILD FAILED in 1s
+1 actionable task: 1 executed

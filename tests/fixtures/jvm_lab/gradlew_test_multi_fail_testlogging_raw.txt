@@ -1,0 +1,55 @@
+> Task :compileJava UP-TO-DATE
+> Task :processResources UP-TO-DATE
+> Task :classes UP-TO-DATE
+> Task :compileTestJava UP-TO-DATE
+> Task :processTestResources NO-SOURCE
+> Task :testClasses UP-TO-DATE
+
+> Task :test FAILED
+
+InventoryTest > cannotReserveMoreThanAvailable() FAILED
+    org.opentest4j.AssertionFailedError: reserving 5 of 1 available units must be rejected ==> expected: <false> but was: <true>
+        at app//org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+        at app//org.junit.jupiter.api.AssertionFailureBuilder.buildAndThrow(AssertionFailureBuilder.java:132)
+        at app//org.junit.jupiter.api.AssertFalse.failNotFalse(AssertFalse.java:63)
+        at app//org.junit.jupiter.api.AssertFalse.assertFalse(AssertFalse.java:36)
+        at app//org.junit.jupiter.api.Assertions.assertFalse(Assertions.java:239)
+        at app//com.example.lab.fail.multi.InventoryTest.cannotReserveMoreThanAvailable(InventoryTest.java:23)
+
+InventoryTest > addAccumulates() PASSED
+
+ShippingPlannerTest > taiwan() PASSED
+
+ShippingPlannerTest > korea() FAILED
+    java.lang.IllegalStateException: no carrier configured for region KR
+        at com.example.lab.shipping.ShippingPlanner.daysFor(ShippingPlanner.java:9)
+        at com.example.lab.fail.multi.ShippingPlannerTest.korea(ShippingPlannerTest.java:19)
+
+SkuParserTest > unknownAlias() FAILED
+    java.lang.NullPointerException: Cannot invoke "String.toUpperCase()" because "resolved" is null
+        at com.example.lab.parsing.SkuParser.normalize(SkuParser.java:15)
+        at com.example.lab.fail.multi.SkuParserTest.unknownAlias(SkuParserTest.java:20)
+
+SkuParserTest > knownAlias() PASSED
+
+6 tests completed, 3 failed
+
+[Incubating] Problems report is available at: file:///D:/Project/Proposals/java-fixture-lab/build/reports/problems/problems-report.html
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':test'.
+> There were failing tests. See the report at: file:///D:/Project/Proposals/java-fixture-lab/build/reports/tests/test/index.html
+
+* Try:
+> Run with --scan to get full insights.
+
+Deprecated Gradle features were used in this build, making it incompatible with Gradle 9.0.
+
+You can use '--warning-mode all' to show the individual deprecation warnings and determine if they come from your own scripts or plugins.
+
+For more on this, please refer to https://docs.gradle.org/8.14.3/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
+
+BUILD FAILED in 1s
+4 actionable tasks: 1 executed, 3 up-to-date

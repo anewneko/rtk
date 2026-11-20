@@ -1,0 +1,50 @@
+[INFO] Scanning for projects...
+[INFO] Loaded 24556 auto-discovered prefixes for remote repository central (prefixes-central.txt)
+[INFO] 
+[INFO] --------------------------< com.example:lab >---------------------------
+[INFO] Building lab 0.0.1-SNAPSHOT
+[INFO]   from pom.xml
+[INFO] --------------------------------[ jar ]---------------------------------
+[INFO] 
+[INFO] --- resources:3.3.1:resources (default-resources) @ lab ---
+[INFO] Copying 1 resource from src\main\resources to target\classes
+[INFO] Copying 0 resource from src\main\resources to target\classes
+[INFO] 
+[INFO] --- compiler:3.14.1:compile (default-compile) @ lab ---
+[INFO] Recompiling the module because of changed source code.
+[INFO] Compiling 17 source files with javac [debug parameters release 21] to target\classes
+[INFO] -------------------------------------------------------------
+[ERROR] COMPILATION ERROR : 
+[INFO] -------------------------------------------------------------
+[ERROR] /D:/Project/Proposals/java-fixture-lab/src/main/java/com/example/lab/order/OrderSummary.java:[9,29] cannot find symbol
+  symbol:   variable length
+  location: variable lines of type java.util.List<java.lang.String>
+[ERROR] /D:/Project/Proposals/java-fixture-lab/src/main/java/com/example/lab/order/OrderSummary.java:[13,32] cannot find symbol
+  symbol:   method formatLabel(long)
+  location: class com.example.lab.order.OrderSummary
+[ERROR] /D:/Project/Proposals/java-fixture-lab/src/main/java/com/example/lab/order/OrderSummary.java:[18,30] incompatible types: long cannot be converted to java.lang.String
+[ERROR] /D:/Project/Proposals/java-fixture-lab/src/main/java/com/example/lab/order/OrderSummary.java:[22,24] incompatible types: java.lang.String cannot be converted to long
+[INFO] 4 errors 
+[INFO] -------------------------------------------------------------
+[INFO] ------------------------------------------------------------------------
+[ERROR] BUILD FAILURE
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  1.548 s
+[INFO] Finished at: 2026-11-20T22:08:20+08:00
+[INFO] ------------------------------------------------------------------------
+[ERROR] Failed to execute goal org.apache.maven.plugins:maven-compiler-plugin:3.14.1:compile (default-compile) on project lab: Compilation failure: Compilation failure: 
+[ERROR] /D:/Project/Proposals/java-fixture-lab/src/main/java/com/example/lab/order/OrderSummary.java:[9,29] cannot find symbol
+[ERROR]   symbol:   variable length
+[ERROR]   location: variable lines of type java.util.List<java.lang.String>
+[ERROR] /D:/Project/Proposals/java-fixture-lab/src/main/java/com/example/lab/order/OrderSummary.java:[13,32] cannot find symbol
+[ERROR]   symbol:   method formatLabel(long)
+[ERROR]   location: class com.example.lab.order.OrderSummary
+[ERROR] /D:/Project/Proposals/java-fixture-lab/src/main/java/com/example/lab/order/OrderSummary.java:[18,30] incompatible types: long cannot be converted to java.lang.String
+[ERROR] /D:/Project/Proposals/java-fixture-lab/src/main/java/com/example/lab/order/OrderSummary.java:[22,24] incompatible types: java.lang.String cannot be converted to long
+[ERROR] -> [Help 1]
+[ERROR] 
+[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+[ERROR] Re-run Maven using the -X switch to enable full debug logging.
+[ERROR] 
+[ERROR] For more information about the errors and possible solutions, please read the following articles:
+[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/MojoFailureException
