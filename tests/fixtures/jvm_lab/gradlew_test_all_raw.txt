@@ -1,0 +1,60 @@
+> Task :compileJava UP-TO-DATE
+> Task :processResources UP-TO-DATE
+> Task :classes UP-TO-DATE
+> Task :compileTestJava UP-TO-DATE
+> Task :processTestResources NO-SOURCE
+> Task :testClasses UP-TO-DATE
+
+> Task :test
+
+DeepCauseTest > emptyPayloadIsRejectedGracefully() FAILED
+    com.example.lab.order.OrderProcessingException at DeepCauseTest.java:17
+        Caused by: java.lang.IllegalStateException at DeepCauseTest.java:17
+            Caused by: java.io.UncheckedIOException at DeepCauseTest.java:17
+                Caused by: java.io.IOException at DeepCauseTest.java:17
+                    Caused by: com.example.lab.order.LabDataException at DeepCauseTest.java:17
+
+BrokenInitContextTest > contextLoads() FAILED
+    java.lang.IllegalStateException at DefaultCacheAwareContextLoaderDelegate.java:180
+        Caused by: org.springframework.beans.factory.BeanCreationException at ConstructorResolver.java:657
+            Caused by: org.springframework.beans.BeanInstantiationException at SimpleInstantiationStrategy.java:200
+                Caused by: java.lang.IllegalStateException at PaymentGatewayConfig.java:22
+                    Caused by: com.example.lab.broken.LabConfigException at PaymentGatewayConfig.java:29
+
+OpenJDK 64-Bit Server VM warning: Sharing is only supported for boot loader classes because bootstrap classpath has been appended
+
+> Task :test FAILED
+
+GreetingRegressionTest > greetingIsInformal() FAILED
+    java.lang.AssertionError at GreetingRegressionTest.java:23
+
+InventoryTest > cannotReserveMoreThanAvailable() FAILED
+    org.opentest4j.AssertionFailedError at InventoryTest.java:23
+
+ShippingPlannerTest > korea() FAILED
+    java.lang.IllegalStateException at ShippingPlannerTest.java:19
+
+SkuParserTest > unknownAlias() FAILED
+    java.lang.NullPointerException at SkuParserTest.java:20
+
+PriceRoundingTest > discountRoundsHalfUp() FAILED
+    org.opentest4j.AssertionFailedError at PriceRoundingTest.java:20
+
+MissingBeanStartupTest > contextLoads() FAILED
+    java.lang.IllegalStateException at DefaultCacheAwareContextLoaderDelegate.java:180
+        Caused by: org.springframework.beans.factory.UnsatisfiedDependencyException at ConstructorResolver.java:804
+            Caused by: org.springframework.beans.factory.NoSuchBeanDefinitionException at DefaultListableBeanFactory.java:2322
+
+22 tests completed, 8 failed
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':test'.
+> There were failing tests. See the report at: file:///D:/Project/Proposals/java-fixture-lab/build/reports/tests/test/index.html
+
+* Try:
+> Run with --scan to get full insights.
+
+BUILD FAILED in 4s
+4 actionable tasks: 1 executed, 3 up-to-date

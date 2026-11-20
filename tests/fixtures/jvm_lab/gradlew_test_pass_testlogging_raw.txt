@@ -1,0 +1,81 @@
+> Task :compileJava UP-TO-DATE
+> Task :processResources UP-TO-DATE
+> Task :classes UP-TO-DATE
+> Task :compileTestJava UP-TO-DATE
+> Task :processTestResources NO-SOURCE
+> Task :testClasses UP-TO-DATE
+
+> Task :test
+
+GreetingControllerTest STANDARD_OUT
+
+      .   ____          _            __ _ _
+     /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+    ( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+     \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+      '  |____| .__|_| |_|_| |_\__, | / / / /
+     =========|_|==============|___/=/_/_/_/
+
+     :: Spring Boot ::               (v3.5.16)
+
+    2026-11-20T22:09:05.718+08:00  INFO 6740 --- [lab] [    Test worker] c.e.lab.pass.GreetingControllerTest      : Starting GreetingControllerTest using Java 21.0.9 with PID 6740 (started by dev in D:\Project\Proposals\java-fixture-lab)
+    2026-11-20T22:09:05.720+08:00  INFO 6740 --- [lab] [    Test worker] c.e.lab.pass.GreetingControllerTest      : No active profile set, falling back to 1 default profile: "default"
+    2026-11-20T22:09:06.506+08:00  INFO 6740 --- [lab] [    Test worker] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+    2026-11-20T22:09:06.506+08:00  INFO 6740 --- [lab] [    Test worker] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+    2026-11-20T22:09:06.508+08:00  INFO 6740 --- [lab] [    Test worker] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+    2026-11-20T22:09:06.536+08:00  INFO 6740 --- [lab] [    Test worker] c.e.lab.pass.GreetingControllerTest      : Started GreetingControllerTest in 0.998 seconds (process running for 1.695)
+
+GreetingControllerTest > greetsByName() STANDARD_ERROR
+    Mockito is currently self-attaching to enable the inline-mock-maker. This will no longer work in future releases of the JDK. Please add Mockito as an agent to your build as described in Mockito's documentation: https://javadoc.io/doc/org.mockito/mockito-core/latest/org.mockito/org/mockito/Mockito.html#0.3
+    WARNING: A Java agent has been loaded dynamically (C:\Users\dev\.gradle\caches\modules-2\files-2.1\net.bytebuddy\byte-buddy-agent\1.17.8\f09415827a71be7ed621c7bd02550678f28bc81c\byte-buddy-agent-1.17.8.jar)
+    WARNING: If a serviceability tool is in use, please run with -XX:+EnableDynamicAgentLoading to hide this warning
+    WARNING: If a serviceability tool is not in use, please run with -Djdk.instrument.traceUsage for more information
+    WARNING: Dynamic loading of agents will be disallowed by default in a future release
+
+OpenJDK 64-Bit Server VM warning: Sharing is only supported for boot loader classes because bootstrap classpath has been appended
+
+> Task :test
+
+GreetingControllerTest > greetsByName() PASSED
+
+GreetingControllerTest > greetsWorldByDefault() PASSED
+
+LabApplicationTests STANDARD_OUT
+
+      .   ____          _            __ _ _
+     /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+    ( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+     \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+      '  |____| .__|_| |_|_| |_\__, | / / / /
+     =========|_|==============|___/=/_/_/_/
+
+     :: Spring Boot ::               (v3.5.16)
+
+    2026-11-20T22:09:07.167+08:00  INFO 6740 --- [lab] [    Test worker] c.example.lab.pass.LabApplicationTests   : Starting LabApplicationTests using Java 21.0.9 with PID 6740 (started by dev in D:\Project\Proposals\java-fixture-lab)
+    2026-11-20T22:09:07.168+08:00  INFO 6740 --- [lab] [    Test worker] c.example.lab.pass.LabApplicationTests   : No active profile set, falling back to 1 default profile: "default"
+    2026-11-20T22:09:07.351+08:00  INFO 6740 --- [lab] [    Test worker] c.example.lab.pass.LabApplicationTests   : Started LabApplicationTests in 0.2 seconds (process running for 2.511)
+
+LabApplicationTests > contextLoads() PASSED
+
+OrderServiceTest > placesValidOrder() PASSED
+
+PriceCalculatorTest > tax(long, int, long) > [1] net=1000, percent=5, expected=50 PASSED
+
+PriceCalculatorTest > tax(long, int, long) > [2] net=2000, percent=5, expected=100 PASSED
+
+PriceCalculatorTest > tax(long, int, long) > [3] net=999, percent=0, expected=0 PASSED
+
+PriceCalculatorTest > tenPercentDiscount() PASSED
+
+PriceCalculatorTest > noDiscount() PASSED
+
+[Incubating] Problems report is available at: file:///D:/Project/Proposals/java-fixture-lab/build/reports/problems/problems-report.html
+
+Deprecated Gradle features were used in this build, making it incompatible with Gradle 9.0.
+
+You can use '--warning-mode all' to show the individual deprecation warnings and determine if they come from your own scripts or plugins.
+
+For more on this, please refer to https://docs.gradle.org/8.14.3/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
+
+BUILD SUCCESSFUL in 3s
+4 actionable tasks: 1 executed, 3 up-to-date
