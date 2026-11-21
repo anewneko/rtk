@@ -700,7 +700,58 @@ fn pre_tool_use_rewrite_output(
     json!({ "hookSpecificOutput": hook_output })
 }
 
+/// Fork (D9): true for a Claude Code PowerShell PreToolUse payload the hook
+/// must leave alone.
+///
+/// The rewrite path splits commands by POSIX shell grammar. PowerShell's
+/// grammar differs (backtick escapes, `$(...)` / `@(...)` subexpressions, the
+/// `&` call operator, `;` and `|` passing objects), so a PowerShell command is
+/// rewritten only when it is one JVM build command — optionally piped into
+/// commands no RTK rule claims. Anything else gets no response, and Claude
+/// Code runs it unchanged.
+fn powershell_outside_scope(v: &Value) -> bool {
+    use super::constants::CLAUDE_POWERSHELL_TOOL;
+    if v.get("tool_name").and_then(Value::as_str) != Some(CLAUDE_POWERSHELL_TOOL) {
+        return false;
+    }
+    if !matches!(
+        v.get("hook_event_name").and_then(Value::as_str),
+        Some(PRE_TOOL_USE_KEY) | None
+    ) {
+        return false;
+    }
+    let cmd = v
+        .pointer("/tool_input/command")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    !is_powershell_jvm_command(cmd)
+}
+
+fn is_powershell_jvm_command(cmd: &str) -> bool {
+    use crate::discover::registry::{Classification, classify_command};
+    const JVM_RTK_COMMANDS: &[&str] = &["rtk mvn", "rtk mvnd", "rtk gradlew"];
+    if cmd.contains([';', '\n', '\r', '`']) || ["$(", "@(", "&&"].iter().any(|op| cmd.contains(op))
+    {
+        return false;
+    }
+    // `||` leaves an empty stage, rejected below.
+    let mut stages = cmd.split('|');
+    let first = stages.next().unwrap_or("");
+    let is_jvm = matches!(
+        classify_command(first),
+        Classification::Supported { rtk_equivalent, .. } if JVM_RTK_COMMANDS.contains(&rtk_equivalent)
+    );
+    is_jvm
+        && stages.all(|stage| {
+            !stage.trim().is_empty()
+                && !matches!(classify_command(stage), Classification::Supported { .. })
+        })
+}
+
 fn process_claude_payload(v: &Value) -> PayloadAction {
+    if powershell_outside_scope(v) {
+        return PayloadAction::Ignore;
+    }
     let cmd = match v
         .pointer("/tool_input/command")
         .and_then(|c| c.as_str())
@@ -818,6 +869,15 @@ pub fn run_claude() -> Result<()> {
             return Ok(());
         }
     };
+
+    // Before the pipeline too: its shell rules would otherwise rewrite
+    // PowerShell commands outside the JVM scope (fork, D9).
+    if powershell_outside_scope(&v) {
+        if let Some(cmd) = v.pointer("/tool_input/command").and_then(Value::as_str) {
+            audit_log("skip:powershell_scope", cmd, "");
+        }
+        return Ok(());
+    }
 
     #[cfg(feature = "engine")]
     if claude_pipeline::handle(&v, raw_len)? {
@@ -2159,6 +2219,100 @@ mod tests {
     #[test]
     fn test_claude_passthrough_no_output() {
         assert!(run_claude_inner(&claude_input("htop")).is_none());
+    }
+
+    // ── Fork (D9): Claude Code PowerShell tool, JVM commands only ──
+
+    fn powershell_input(cmd: &str) -> String {
+        json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "PowerShell",
+            "tool_input": { "command": cmd }
+        })
+        .to_string()
+    }
+
+    fn rewritten_command(output: &str) -> String {
+        let v: Value = serde_json::from_str(output).unwrap();
+        v.pointer("/hookSpecificOutput/updatedInput/command")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn powershell_jvm_wrappers_are_rewritten() {
+        for (cmd, want) in [
+            (r".\mvnw.cmd test", "rtk mvn test"),
+            (
+                r".\mvnw.cmd -Dtest=PriceRoundingTest test",
+                "rtk mvn -Dtest=PriceRoundingTest test",
+            ),
+            (r".\gradlew.bat test", "rtk gradlew test"),
+            (
+                r".\gradlew.bat test --tests 'com.example.lab.fail.single.*'",
+                "rtk gradlew test --tests 'com.example.lab.fail.single.*'",
+            ),
+            ("mvn test", "rtk mvn test"),
+        ] {
+            let out = run_claude_inner(&powershell_input(cmd))
+                .unwrap_or_else(|| panic!("no rewrite for {cmd}"));
+            assert_eq!(rewritten_command(&out), want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn powershell_commands_outside_jvm_pass_through() {
+        for cmd in [
+            "git status",
+            "git status | Select-Object -First 3",
+            "cargo test",
+            "Get-ChildItem | Select-Object Name",
+            // a JVM command chained with or feeding anything RTK would also touch
+            r".\mvnw.cmd test; git status",
+            r".\mvnw.cmd test && git status",
+            r".\mvnw.cmd test || git status",
+            r".\mvnw.cmd test | grep ERROR",
+            // PowerShell-only syntax the POSIX splitter cannot read
+            r"& .\mvnw.cmd test",
+            r".\mvnw.cmd test -Dfoo=$(Get-Date)",
+            "cmd /c mvnw.cmd test",
+            ".\\mvnw.cmd test `\n  -Dfoo=bar",
+        ] {
+            assert!(
+                run_claude_inner(&powershell_input(cmd)).is_none(),
+                "{cmd} must pass through"
+            );
+        }
+    }
+
+    #[test]
+    fn powershell_jvm_command_may_pipe_into_non_rtk_stages() {
+        assert!(is_powershell_jvm_command(
+            r".\mvnw.cmd test 2>&1 | Select-Object -Last 40"
+        ));
+        assert!(!is_powershell_jvm_command(r".\mvnw.cmd test |"));
+        assert!(!is_powershell_jvm_command(r".\mvnw.cmd dependency:tree"));
+    }
+
+    #[test]
+    fn powershell_scope_gates_only_the_pre_tool_use_event() {
+        let post = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "PowerShell",
+            "tool_input": { "command": "git status" }
+        });
+        assert!(!powershell_outside_scope(&post));
+        let pre: Value = serde_json::from_str(&powershell_input("git status")).unwrap();
+        assert!(powershell_outside_scope(&pre));
+    }
+
+    #[test]
+    fn bash_payload_is_not_gated() {
+        let v: Value = serde_json::from_str(&claude_input("git status")).unwrap();
+        assert!(!powershell_outside_scope(&v));
+        let out = run_claude_inner(&claude_input("git status")).unwrap();
+        assert_eq!(rewritten_command(&out), "rtk git status");
     }
 
     #[test]

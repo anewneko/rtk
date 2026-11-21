@@ -12,8 +12,17 @@ pub const BEFORE_TOOL_KEY: &str = "BeforeTool";
 
 /// Native Rust hook command for Claude Code (replaces rtk-rewrite.sh).
 pub const CLAUDE_HOOK_COMMAND: &str = "rtk hook claude";
-/// Tool matcher for the Claude Code PreToolUse rewrite hook.
+/// Tool matcher for the Claude Code PreToolUse rewrite hook. Codex's
+/// `hooks.json` shares it, so it stays `Bash`; Claude Code registers
+/// [`CLAUDE_REWRITE_MATCHER`] instead.
 pub const CLAUDE_PRE_MATCHER: &str = "Bash";
+/// Claude Code's PowerShell tool (fork, D9). The rewrite hook covers it for
+/// JVM build commands only: `hook_cmd::powershell_outside_scope`.
+pub const CLAUDE_POWERSHELL_TOOL: &str = "PowerShell";
+/// [`CLAUDE_PRE_MATCHER`] plus the PowerShell tool: what Claude Code's
+/// PreToolUse entry registers when no engine pipeline composes the matcher.
+#[cfg_attr(feature = "engine", allow(dead_code))]
+pub const CLAUDE_REWRITE_MATCHER: &str = "Bash|PowerShell";
 #[cfg(feature = "engine")]
 /// Claude Code tool names per engine subject. A pipeline that registers no
 /// rule for a subject must not spawn the hook for its tools, so the matcher
