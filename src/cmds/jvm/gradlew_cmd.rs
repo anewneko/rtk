@@ -223,20 +223,21 @@ fn new_gradle_command(args: &[String]) -> Command {
     cmd
 }
 
-/// `StreamFilter` for build mode: keeps lines for which `filter_build_line` returns true.
-struct BuildLineFilter;
+/// `StreamFilter` for build mode: `GradleOutputFilter`, keeping blank lines.
+struct BuildLineFilter<'a>(GradleOutputFilter<'a>);
 
-impl StreamFilter for BuildLineFilter {
+fn with_newlines(lines: Vec<String>) -> String {
+    lines.into_iter().map(|l| l + "\n").collect()
+}
+
+impl StreamFilter for BuildLineFilter<'_> {
     fn feed_line(&mut self, line: &str) -> Option<String> {
-        if filter_build_line(line) {
-            Some(format!("{}\n", line))
-        } else {
-            None
-        }
+        let out = with_newlines(self.0.feed_line(line));
+        (!out.is_empty()).then_some(out)
     }
 
     fn flush(&mut self) -> String {
-        String::new()
+        with_newlines(self.0.finish())
     }
 }
 
@@ -252,13 +253,19 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     let tool = gradlew_binary();
 
     match detect_task(args) {
-        GradlewTask::Build => runner::run_streamed(
-            cmd,
-            tool,
-            &args_display,
-            Box::new(BuildLineFilter),
-            RunOptions::with_tee("gradlew_build").always_recall(),
-        ),
+        GradlewTask::Build => {
+            let pkgs = user_packages();
+            runner::run_streamed(
+                cmd,
+                tool,
+                &args_display,
+                Box::new(BuildLineFilter(GradleOutputFilter::new(
+                    fold_options(&pkgs),
+                    true,
+                ))),
+                RunOptions::with_tee("gradlew_build").always_recall(),
+            )
+        }
         GradlewTask::Test => {
             let pkgs = user_packages();
             runner::run_filtered(
@@ -358,7 +365,11 @@ fn filter_build_line(line: &str) -> bool {
 //   `APPLICATION FAILED TO START` report are kept; every other run of lines becomes a counted
 //   `… N lines omitted` marker in place, never a silent gap.
 //
-// Everything outside a block goes through `keep_outer_test_line`.
+// Everything outside a block is build output: see `GradleOutputFilter::feed_outer`.
+//
+// Build mode (streamed) and test mode (buffered) share `GradleOutputFilter`: `gradlew build`
+// runs the tests too, and `gradlew test` compiles first, so each mode meets the other's
+// output.
 
 static TEST_EVENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\S.* (PASSED|SKIPPED|FAILED)$").unwrap());
@@ -368,6 +379,14 @@ static TEST_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\d+ tests? completed|\d+ tests? failed|There were failing tests|See the report at")
         .unwrap()
 });
+/// A compiler diagnostic: `<file>.java:9: error: cannot find symbol` (javac; kotlinc's `e: `
+/// lines are already kept by `filter_build_line`).
+static COMPILER_DIAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*\S.*\.(?:java|kt|kts|groovy|scala):\d+: (?:error|warning): ").unwrap()
+});
+/// javac's closing count: `4 errors`, `1 warning`.
+static COMPILER_COUNT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+ (?:errors?|warnings?)$").unwrap());
 
 /// What an indented line after an unindented one belongs to.
 enum TestBlock {
@@ -376,73 +395,195 @@ enum TestBlock {
     Output(String),
 }
 
+fn leading_ws(line: &str) -> &str {
+    &line[..line.len() - line.trim_start().len()]
+}
+
+/// The Gradle output filter shared by build and test mode (see the section comment above).
+struct GradleOutputFilter<'a> {
+    opts: FoldOptions<'a>,
+    /// Build mode keeps blank lines (they separate error sections); test mode drops them.
+    keep_blank: bool,
+    block: TestBlock,
+    folder: StackTraceFolder<'a>,
+    /// Failure block: blank lines are emitted only when more block content follows.
+    pending_blanks: usize,
+    output_lines: Vec<String>,
+    /// Inside a compiler diagnostic: the indentation of its first line. Its source line,
+    /// `^` caret, `symbol:` and `location:` lines are indented further (G12).
+    diag_indent: Option<usize>,
+    /// The current diagnostic repeats one already shown: Gradle prints the whole compiler
+    /// output a second time under `* What went wrong:`.
+    diag_repeat: bool,
+    seen_diags: std::collections::HashSet<String>,
+    /// Lines of the current run of repeated compiler output, and the indentation of its marker.
+    repeat_lines: usize,
+    repeat_indent: String,
+    /// Inside the `* What went wrong:` section, which runs to the next blank line.
+    in_what_went_wrong: bool,
+}
+
+impl<'a> GradleOutputFilter<'a> {
+    fn new(opts: FoldOptions<'a>, keep_blank: bool) -> Self {
+        Self {
+            opts,
+            keep_blank,
+            block: TestBlock::None,
+            folder: StackTraceFolder::new(opts),
+            pending_blanks: 0,
+            output_lines: Vec::new(),
+            diag_indent: None,
+            diag_repeat: false,
+            seen_diags: std::collections::HashSet::new(),
+            repeat_lines: 0,
+            repeat_indent: String::new(),
+            in_what_went_wrong: false,
+        }
+    }
+
+    fn feed_line(&mut self, line: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if !matches!(self.block, TestBlock::None) {
+            let blank = line.trim().is_empty();
+            if blank || line.starts_with([' ', '\t']) {
+                match self.block {
+                    TestBlock::Failure if blank => self.pending_blanks += 1,
+                    TestBlock::Failure => {
+                        for _ in 0..std::mem::take(&mut self.pending_blanks) {
+                            out.extend(self.folder.feed_line(""));
+                        }
+                        out.extend(self.folder.feed_line(line));
+                    }
+                    _ => self.output_lines.push(line.to_string()),
+                }
+                return out;
+            }
+            // An unindented line ends the block.
+            out.extend(self.end_block());
+        }
+
+        let event = if TASK_LINE.is_match(line) {
+            None
+        } else {
+            TEST_EVENT.captures(line)
+        };
+        if event.is_some() || OUTPUT_HEADER.is_match(line) {
+            self.flush_repeat(&mut out);
+            self.diag_indent = None;
+            self.in_what_went_wrong = false;
+        }
+        if OUTPUT_HEADER.is_match(line) {
+            self.block = TestBlock::Output(line.to_string());
+        } else if let Some(event) = event {
+            if &event[1] == "FAILED" {
+                out.push(line.to_string());
+                self.block = TestBlock::Failure;
+                self.folder = StackTraceFolder::new(self.opts);
+            } // PASSED / SKIPPED: dropped
+        } else {
+            out.extend(self.feed_outer(line));
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Vec<String> {
+        let mut out = self.end_block();
+        self.flush_repeat(&mut out);
+        out
+    }
+
+    fn end_block(&mut self) -> Vec<String> {
+        match std::mem::replace(&mut self.block, TestBlock::None) {
+            TestBlock::Failure => {
+                self.pending_blanks = 0;
+                self.folder.finish()
+            }
+            TestBlock::Output(header) => {
+                let lines = std::mem::take(&mut self.output_lines);
+                compact_test_output(&header, &lines, self.opts)
+            }
+            TestBlock::None => Vec::new(),
+        }
+    }
+
+    fn flush_repeat(&mut self, out: &mut Vec<String>) {
+        let n = std::mem::take(&mut self.repeat_lines);
+        if n > 0 {
+            out.push(format!(
+                "{}… {n} lines omitted (repeats the compiler output above)",
+                self.repeat_indent
+            ));
+        }
+    }
+
+    /// A line outside any test block.
+    fn feed_outer(&mut self, line: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let indent = leading_ws(line).len();
+        let blank = line.trim().is_empty();
+
+        if let Some(k) = self.diag_indent {
+            if !blank && indent > k {
+                if self.diag_repeat {
+                    self.repeat_lines += 1;
+                } else {
+                    out.push(line.to_string());
+                }
+                return out;
+            }
+            self.diag_indent = None;
+        }
+
+        let is_diag = COMPILER_DIAG.is_match(line);
+        if is_diag {
+            self.diag_indent = Some(indent);
+            self.diag_repeat = !self.seen_diags.insert(line.trim().to_string());
+        }
+        let repeat = (is_diag && self.diag_repeat)
+            || (self.repeat_lines > 0 && COMPILER_COUNT.is_match(line.trim()));
+        if repeat {
+            if self.repeat_lines == 0 {
+                self.repeat_indent = leading_ws(line).to_string();
+            }
+            self.repeat_lines += 1;
+            return out;
+        }
+        self.flush_repeat(&mut out);
+
+        if line.starts_with("* What went wrong:") {
+            self.in_what_went_wrong = true;
+        } else if self.in_what_went_wrong && (blank || line.starts_with("* ")) {
+            self.in_what_went_wrong = false;
+        }
+
+        let keep = if blank {
+            self.keep_blank
+        } else {
+            is_diag
+                || self.in_what_went_wrong
+                || COMPILER_COUNT.is_match(line)
+                || TEST_SUMMARY.is_match(line)
+                || filter_build_line(line)
+                || has_whitelist_keyword(line)
+        };
+        if keep {
+            out.push(line.to_string());
+        }
+        out
+    }
+}
+
 fn filter_test(output: &str, user_packages: &[String]) -> String {
     if output.is_empty() {
         return String::new();
     }
 
-    let opts = fold_options(user_packages);
+    let mut filter = GradleOutputFilter::new(fold_options(user_packages), false);
     let mut result_lines: Vec<String> = Vec::new();
-    let mut block = TestBlock::None;
-    let mut folder = StackTraceFolder::new(opts);
-    let mut pending_blanks = 0usize; // failure block: blanks are kept only between content
-    let mut output_lines: Vec<&str> = Vec::new();
-
     for line in output.lines() {
-        if !matches!(block, TestBlock::None) {
-            let blank = line.trim().is_empty();
-            if blank || line.starts_with([' ', '\t']) {
-                match block {
-                    TestBlock::Failure if blank => pending_blanks += 1,
-                    TestBlock::Failure => {
-                        for _ in 0..std::mem::take(&mut pending_blanks) {
-                            result_lines.extend(folder.feed_line(""));
-                        }
-                        result_lines.extend(folder.feed_line(line));
-                    }
-                    _ => output_lines.push(line),
-                }
-                continue;
-            }
-            // An unindented line ends the block.
-            match std::mem::replace(&mut block, TestBlock::None) {
-                TestBlock::Failure => {
-                    result_lines.extend(folder.finish());
-                    pending_blanks = 0;
-                }
-                TestBlock::Output(header) => {
-                    result_lines.extend(compact_test_output(&header, &output_lines, opts));
-                    output_lines.clear();
-                }
-                TestBlock::None => {}
-            }
-        }
-
-        if OUTPUT_HEADER.is_match(line) {
-            block = TestBlock::Output(line.to_string());
-            continue;
-        }
-        if !TASK_LINE.is_match(line)
-            && let Some(event) = TEST_EVENT.captures(line)
-        {
-            if &event[1] == "FAILED" {
-                result_lines.push(line.to_string());
-                block = TestBlock::Failure;
-                folder = StackTraceFolder::new(opts);
-            }
-            continue; // PASSED / SKIPPED: dropped
-        }
-        if keep_outer_test_line(line) {
-            result_lines.push(line.to_string());
-        }
+        result_lines.extend(filter.feed_line(line));
     }
-    match block {
-        TestBlock::Failure => result_lines.extend(folder.finish()),
-        TestBlock::Output(header) => {
-            result_lines.extend(compact_test_output(&header, &output_lines, opts))
-        }
-        TestBlock::None => {}
-    }
+    result_lines.extend(filter.finish());
 
     let filtered = result_lines.join("\n");
 
@@ -458,18 +599,9 @@ fn filter_test(output: &str, user_packages: &[String]) -> String {
     filtered
 }
 
-/// Lines outside any test block: build status, test summary, build errors, and anything
-/// whitelisted. Blank lines, task lines and the `* Try:` advice are dropped.
-fn keep_outer_test_line(line: &str) -> bool {
-    if line.trim().is_empty() || TASK_LINE.is_match(line) || TRY_SECTION.is_match(line) {
-        return false;
-    }
-    TEST_SUMMARY.is_match(line) || filter_build_line(line) || has_whitelist_keyword(line)
-}
-
 /// Compacts one `STANDARD_OUT` / `STANDARD_ERROR` block (see the section comment above).
 /// A block with nothing worth keeping collapses into one marker that names the header.
-fn compact_test_output(header: &str, lines: &[&str], opts: FoldOptions) -> Vec<String> {
+fn compact_test_output(header: &str, lines: &[String], opts: FoldOptions) -> Vec<String> {
     static EXC_HEADER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"^(?:Exception in thread "[^"]*" )?(?:[A-Za-z_$][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error|Throwable)(?::|\s|$)"#,
@@ -1966,6 +2098,103 @@ FooTest > bar() STANDARD_OUT
 FooTest > bar() FAILED
     java.lang.AssertionError: nope
 BUILD FAILED in 1s"
+        );
+    }
+
+    /// Build mode as the runner drives it: one `feed_line` per line, then `flush`.
+    fn filter_build(input: &str, pkgs: &[String]) -> String {
+        let mut f = BuildLineFilter(GradleOutputFilter::new(fold_options(pkgs), true));
+        let mut out: String = input.lines().filter_map(|l| f.feed_line(l)).collect();
+        out.push_str(&f.flush());
+        out
+    }
+
+    // G12: javac's source line, caret, `symbol:` and `location:` survive; Gradle's second copy
+    // of the compiler output (under `* What went wrong:`) becomes one counted marker.
+    #[test]
+    fn test_lab_compile_error_keeps_javac_context() {
+        let raw = lab_fixture("gradlew_compile_error_raw.txt");
+        let out = filter_build(&raw, &lab());
+        let expected = "
+D:\\Project\\Proposals\\java-fixture-lab\\src\\main\\java\\com\\example\\lab\\order\\OrderSummary.java:9: error: cannot find symbol
+\t\treturn lines.length;
+\t\t            ^
+  symbol:   variable length
+  location: variable lines of type List<String>
+D:\\Project\\Proposals\\java-fixture-lab\\src\\main\\java\\com\\example\\lab\\order\\OrderSummary.java:13: error: cannot find symbol
+\t\tString label = formatLabel(orderId);
+\t\t               ^
+  symbol:   method formatLabel(long)
+  location: class OrderSummary
+D:\\Project\\Proposals\\java-fixture-lab\\src\\main\\java\\com\\example\\lab\\order\\OrderSummary.java:18: error: incompatible types: long cannot be converted to String
+\t\tString sum = 0L;
+\t\t             ^
+D:\\Project\\Proposals\\java-fixture-lab\\src\\main\\java\\com\\example\\lab\\order\\OrderSummary.java:22: error: incompatible types: String cannot be converted to long
+\t\treturn sum;
+\t\t       ^
+4 errors
+
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':compileJava'.
+> Compilation failed; see the compiler output below.
+  … 17 lines omitted (repeats the compiler output above)
+
+
+BUILD FAILED in 1s
+1 actionable task: 1 executed
+";
+        assert_eq!(out, expected);
+        assert_eq!(out.matches("symbol:").count(), 2);
+        assert_eq!(out.matches("location:").count(), 2);
+        crate::cmds::jvm::invariants::assert_invariants(&raw, &out);
+        let pct = savings(&raw, &out);
+        assert!(pct >= 20.0, "expected ≥20% savings, got {pct:.1}%");
+    }
+
+    #[test]
+    fn test_lab_compile_error_under_test_task_keeps_context() {
+        // `gradlew test` compiles first: the test filter must not drop javac output either
+        let out = filter_test(&lab_fixture("gradlew_compile_error_raw.txt"), &lab());
+        assert_eq!(out.matches("symbol:").count(), 2, "{out}");
+        assert!(out.contains("\t\tString sum = 0L;\n\t\t             ^\n"));
+        assert!(out.contains("> Compilation failed; see the compiler output below."));
+    }
+
+    #[test]
+    fn test_build_mode_folds_failing_tests_too() {
+        // `gradlew build` runs the tests: G1/G10 apply in build mode as well
+        let raw = lab_fixture("gradlew_test_single_fail_testlogging_raw.txt");
+        let out = filter_build(&raw, &lab());
+        assert!(out.contains(
+            "org.opentest4j.AssertionFailedError: discounted total should round half up"
+        ));
+        assert!(out.contains("        … 4 frames omitted (junit)\n"));
+        crate::cmds::jvm::invariants::assert_invariants(&raw, &out);
+    }
+
+    #[test]
+    fn test_compiler_warning_keeps_context() {
+        let input = "\
+> Task :compileJava
+/src/Foo.java:5: warning: [deprecation] bar() in Baz has been deprecated
+        baz.bar();
+           ^
+1 warning
+
+BUILD SUCCESSFUL in 1s";
+        assert_eq!(
+            filter_build(input, &[]),
+            "\
+/src/Foo.java:5: warning: [deprecation] bar() in Baz has been deprecated
+        baz.bar();
+           ^
+1 warning
+
+BUILD SUCCESSFUL in 1s
+"
         );
     }
 
