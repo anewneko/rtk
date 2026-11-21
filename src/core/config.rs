@@ -31,6 +31,8 @@ pub struct Config {
     pub limits: LimitsConfig,
     #[serde(default)]
     pub awareness: AwarenessConfig,
+    #[serde(default, skip_serializing_if = "JvmConfig::is_empty")]
+    pub jvm: JvmConfig,
 }
 
 /// How much the agent is told about RTK by the instructions file `rtk init` writes.
@@ -261,6 +263,24 @@ impl Default for LimitsConfig {
             status_max_untracked: 10,
             passthrough_max_chars: 2000,
         }
+    }
+}
+
+/// `[jvm]` (fork-only): settings for the Java filters in `src/cmds/jvm/`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct JvmConfig {
+    /// Package prefixes whose stack frames are the user's own code (e.g.
+    /// `["com.acme"]`). Only a fallback: the project's `pom.xml` `groupId` or
+    /// Gradle `group` wins when one can be inferred. See
+    /// `cmds::jvm::project_info`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_packages: Vec<String>,
+}
+
+impl JvmConfig {
+    /// Nothing set, so `rtk config` and `save()` leave the section out.
+    fn is_empty(&self) -> bool {
+        self.user_packages.is_empty()
     }
 }
 
