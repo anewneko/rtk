@@ -342,6 +342,7 @@ pub fn fold_all(text: &str, opts: &FoldOptions) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmds::jvm::invariants::assert_invariants;
 
     const LAB: &str = "com.example.lab";
 
@@ -813,6 +814,7 @@ after";
         let out = lf(&fold(raw, &pkgs(), 10));
         let raw = &lf(raw);
         assert_structure_kept(raw, &out);
+        assert_invariants(raw, &out);
         for ty in CAUSE_TYPES {
             assert!(out.contains(ty), "{ty} missing");
         }
@@ -830,6 +832,7 @@ after";
         );
         let out = fold(raw, &pkgs(), 10);
         assert_structure_kept(raw, &out);
+        assert_invariants(raw, &out);
         for ty in CAUSE_TYPES {
             assert!(out.contains(ty), "{ty} missing");
         }
@@ -845,6 +848,7 @@ after";
         let out = lf(&fold(raw, &pkgs(), 10));
         let raw = &lf(raw);
         assert_structure_kept(raw, &out);
+        assert_invariants(raw, &out);
         assert!(out.contains("org.opentest4j.AssertionFailedError: discounted total should round half up ==> expected: <1050> but was: <950>"));
         assert!(out.contains("        … 4 frames omitted (junit)\n"));
     }
@@ -858,6 +862,7 @@ after";
         let out = lf(&fold(raw, pkgs, 10));
         let raw = &lf(raw);
         assert_structure_kept(raw, &out);
+        assert_invariants(raw, &out);
         assert!(
             out.contains("LabConfigException: missing required property 'lab.payment.api-key'")
         );
@@ -897,4 +902,77 @@ after";
             "gradle springboot (trace%, whole%): user {user:.1?} conservative {conservative:.1?}"
         );
     }
+
+    /// 性質測試（提案第 6 節）：每個 WP-1A fixture、使用者／保守模式、不同上限，
+    /// `fold_all` 的輸出都要通過不變式檢查。上限 3 會讓中段標記真的出現。
+    #[test]
+    fn every_fixture_passes_invariants() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jvm_lab");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).expect("jvm_lab fixtures") {
+            let path = entry.expect("dir entry").path();
+            if !path.to_string_lossy().ends_with("_raw.txt") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).expect("utf-8 fixture");
+            for pkgs in [pkgs(), Vec::new()] {
+                for max in [0, 3, 10] {
+                    let out = fold(&raw, &pkgs, max);
+                    let result = std::panic::catch_unwind(|| assert_invariants(&raw, &out));
+                    assert!(
+                        result.is_ok(),
+                        "{} (user_packages {pkgs:?}, max {max})",
+                        path.display()
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert!(
+            checked >= 20,
+            "expected the WP-1A fixtures, found {checked}"
+        );
+    }
+
+    /// 反向確認不變式檢查在真實輸出上不是空轉：弄壞 folder 的輸出，檢查器要抓到。
+    #[test]
+    fn invariants_catch_broken_fold_output() {
+        use crate::cmds::jvm::invariants::{CAUSE_CHAIN, OMISSION_MARKER, check_invariants};
+        let raw = include_str!("../../../tests/fixtures/jvm_lab/mvn_test_springboot_fail_raw.txt");
+        let out = fold(raw, &pkgs(), 10);
+        let rules = |broken: &str| -> Vec<&'static str> {
+            check_invariants(raw, broken)
+                .into_iter()
+                .map(|v| v.rule)
+                .collect()
+        };
+        let is_marker = |l: &str| l.trim_start().starts_with("… ");
+
+        // 刪掉所有標記
+        let no_markers: String = out
+            .split_inclusive('\n')
+            .filter(|l| !is_marker(l))
+            .collect();
+        let v = rules(&no_markers);
+        assert!(
+            !v.is_empty() && v.iter().all(|r| *r == OMISSION_MARKER),
+            "{v:?}"
+        );
+
+        // 標記的數字少 1
+        let off_by_one = MARKER_NUM_RE.replace_all(&out, |c: &regex::Captures| {
+            format!("… {} frames", c[1].parse::<usize>().expect("digits") - 1)
+        });
+        assert!(rules(&off_by_one).contains(&OMISSION_MARKER));
+
+        // 刪掉一個 `Caused by:` 段落的標頭行
+        let no_cause: String = out
+            .split_inclusive('\n')
+            .filter(|l| !l.starts_with("Caused by: java.lang.IllegalStateException: payment"))
+            .collect();
+        assert!(rules(&no_cause).contains(&CAUSE_CHAIN));
+    }
+
+    static MARKER_NUM_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"… (\d+) frames").unwrap());
 }
