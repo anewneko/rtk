@@ -2101,6 +2101,157 @@ BUILD FAILED in 1s"
         );
     }
 
+    // ── Golden tests (runner order: stdout, then stderr — G13) ───────────────
+    //
+    // Gradle writes the test summary, `FAILURE:`, `* What went wrong:` and `BUILD FAILED` to
+    // stderr, so the filter receives them *after* `N actionable tasks`. They must all survive,
+    // in that order. The full-output hint is not part of these: `runner` appends it.
+
+    fn golden(name: &str) -> String {
+        filter_test(&runner_order(&lab_fixture(name)), &lab())
+    }
+
+    const FAILED_TAIL: &str = "4 actionable tasks: 1 executed, 3 up-to-date
+FAILURE: Build failed with an exception.
+* What went wrong:
+Execution failed for task ':test'.
+> There were failing tests. See the report at: file:///D:/Project/Proposals/java-fixture-lab/build/reports/tests/test/index.html";
+
+    fn failed_tail(summary: &str, secs: u32) -> String {
+        FAILED_TAIL.replacen("\nFAILURE:", &format!("\n{summary}\nFAILURE:"), 1)
+            + &format!("\nBUILD FAILED in {secs}s")
+    }
+
+    #[test]
+    fn test_golden_pass() {
+        assert_eq!(
+            golden("gradlew_test_pass_raw.txt"),
+            "BUILD SUCCESSFUL in 4s\n4 actionable tasks: 1 executed, 3 up-to-date"
+        );
+    }
+
+    #[test]
+    fn test_golden_pass_testlogging() {
+        assert_eq!(
+            golden("gradlew_test_pass_testlogging_raw.txt"),
+            "\
+… 13 lines omitted (GreetingControllerTest STANDARD_OUT)
+… 5 lines omitted (GreetingControllerTest > greetsByName() STANDARD_ERROR)
+… 10 lines omitted (LabApplicationTests STANDARD_OUT)
+BUILD SUCCESSFUL in 3s
+4 actionable tasks: 1 executed, 3 up-to-date"
+        );
+    }
+
+    #[test]
+    fn test_golden_single_fail() {
+        assert_eq!(
+            golden("gradlew_test_single_fail_raw.txt"),
+            "\
+PriceRoundingTest > discountRoundsHalfUp() FAILED
+    org.opentest4j.AssertionFailedError at PriceRoundingTest.java:20
+"
+            .to_string()
+                + &failed_tail("3 tests completed, 1 failed", 1)
+        );
+    }
+
+    #[test]
+    fn test_golden_startup_fail() {
+        assert_eq!(
+            golden("gradlew_test_startup_fail_raw.txt"),
+            "\
+MissingBeanStartupTest > contextLoads() FAILED
+    java.lang.IllegalStateException at DefaultCacheAwareContextLoaderDelegate.java:180
+        Caused by: org.springframework.beans.factory.UnsatisfiedDependencyException at ConstructorResolver.java:804
+            Caused by: org.springframework.beans.factory.NoSuchBeanDefinitionException at DefaultListableBeanFactory.java:2322
+"
+            .to_string()
+                + &failed_tail("1 test completed, 1 failed", 2)
+        );
+    }
+
+    #[test]
+    fn test_golden_multi_fail_testlogging() {
+        assert_eq!(
+            golden("gradlew_test_multi_fail_testlogging_raw.txt"),
+            "\
+InventoryTest > cannotReserveMoreThanAvailable() FAILED
+    org.opentest4j.AssertionFailedError: reserving 5 of 1 available units must be rejected ==> expected: <false> but was: <true>
+        at app//org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+        … 4 frames omitted (junit)
+        at app//com.example.lab.fail.multi.InventoryTest.cannotReserveMoreThanAvailable(InventoryTest.java:23)
+ShippingPlannerTest > korea() FAILED
+    java.lang.IllegalStateException: no carrier configured for region KR
+        at com.example.lab.shipping.ShippingPlanner.daysFor(ShippingPlanner.java:9)
+        at com.example.lab.fail.multi.ShippingPlannerTest.korea(ShippingPlannerTest.java:19)
+SkuParserTest > unknownAlias() FAILED
+    java.lang.NullPointerException: Cannot invoke \"String.toUpperCase()\" because \"resolved\" is null
+        at com.example.lab.parsing.SkuParser.normalize(SkuParser.java:15)
+        at com.example.lab.fail.multi.SkuParserTest.unknownAlias(SkuParserTest.java:20)
+"
+            .to_string()
+                + &failed_tail("6 tests completed, 3 failed", 1)
+        );
+    }
+
+    #[test]
+    fn test_golden_deep_cause_testlogging() {
+        assert_eq!(
+            golden("gradlew_test_deep_cause_testlogging_raw.txt"),
+            "\
+DeepCauseTest > emptyPayloadIsRejectedGracefully() FAILED
+    com.example.lab.order.OrderProcessingException: order #42 could not be placed
+        at app//com.example.lab.order.OrderService.placeOrder(OrderService.java:18)
+        at app//com.example.lab.fail.cause.DeepCauseTest.emptyPayloadIsRejectedGracefully(DeepCauseTest.java:17)
+
+        Caused by:
+        java.lang.IllegalStateException: persisting order 42 failed
+            at com.example.lab.order.OrderService.persist(OrderService.java:27)
+            at com.example.lab.order.OrderService.placeOrder(OrderService.java:15)
+            ... 1 more
+
+            Caused by:
+            java.io.UncheckedIOException: journal write failed
+                at com.example.lab.order.OrderRepository.save(OrderRepository.java:19)
+                at com.example.lab.order.OrderService.persist(OrderService.java:24)
+                ... 2 more
+
+                Caused by:
+                java.io.IOException: append to order journal failed
+                    at com.example.lab.order.OrderRepository.save(OrderRepository.java:19)
+                    ... 3 more
+
+                    Caused by:
+                    com.example.lab.order.LabDataException: checksum mismatch for order 42: empty payload
+                        at app//com.example.lab.order.OrderJournal.append(OrderJournal.java:7)
+                        at app//com.example.lab.order.OrderRepository.save(OrderRepository.java:16)
+                        ... 3 more
+"
+            .to_string()
+                + &failed_tail("1 test completed, 1 failed", 1)
+        );
+    }
+
+    /// G13: whatever order the streams arrive in, the same lines survive.
+    #[test]
+    fn test_stream_order_does_not_change_what_survives() {
+        for name in GRADLE_TEST_FIXTURES {
+            let interleaved = lab_fixture(name);
+            let mut a: Vec<String> = filter_test(&interleaved, &lab())
+                .lines()
+                .map(str::to_string)
+                .collect();
+            let mut b: Vec<String> = filter_test(&runner_order(&interleaved), &lab())
+                .lines()
+                .map(str::to_string)
+                .collect();
+            a.sort();
+            b.sort();
+            assert_eq!(a, b, "{name}");
+        }
+    }
+
     /// Build mode as the runner drives it: one `feed_line` per line, then `flush`.
     fn filter_build(input: &str, pkgs: &[String]) -> String {
         let mut f = BuildLineFilter(GradleOutputFilter::new(fold_options(pkgs), true));
