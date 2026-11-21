@@ -9,7 +9,10 @@
 [child-a] [ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.153 s <<< FAILURE! -- in com.example.rtk.ParallelFailTest
 [child-a] [ERROR] com.example.rtk.ParallelFailTest.reactorDiagnostic -- Time elapsed: 0.098 s <<< FAILURE!
 org.opentest4j.AssertionFailedError: parallel reactor diagnostic ==> expected: <1> but was: <2>
+	at org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+	… 4 frames omitted (junit)
 	at com.example.rtk.ParallelFailTest.reactorDiagnostic(ParallelFailTest.java:10)
+	… 3 frames omitted (jdk)
 [child-a] [INFO] Results:
 [child-b] [INFO] Results:
 [child-a] [ERROR] Failures: 

@@ -5,12 +5,15 @@
 //! capable of state-machine parsing (block collapse, continuation tracking,
 //! mode toggle) that TOML DSL cannot express.
 
+use super::project_info::{UserPackages, detect_user_packages};
+use super::stack_trace::{FoldOptions, StackTraceFolder};
 use crate::core::arg_tokenizer::{
     Dialect, Token, TokenKind, ValueSpec, before_dashdash, has_flag, tokenize_grammar,
 };
 use crate::core::runner::{self, RunOptions};
 use crate::core::shell::display_args;
 use crate::core::truncate::CAP_WARNINGS;
+use crate::core::user_dirs;
 use crate::core::utils::{resolved_command, strip_ansi};
 use anyhow::Result;
 use regex::Regex;
@@ -270,24 +273,191 @@ fn route(args: &[String]) -> MvnRoute {
     MvnRoute::Filtered(phase)
 }
 
-// ── Stack-frame deny-list ────────────────────────────────────────────────────
+// ── Stack-trace folding (fork: G3) ───────────────────────────────────────────
 
-const FRAMEWORK_FRAME_PREFIXES: &[&str] = &[
-    "at org.junit.",
-    "at junit.",
-    "at org.apache.maven.surefire.",
-    "at sun.reflect.",
-    "at jdk.internal.reflect.",
-    "at jdk.proxy",
-    "at java.base/",
-    "at java.lang.reflect.",
-    "at java.util.",
-];
+/// Visible-line cap per frame segment after folding (`FoldOptions`); the
+/// bottom cause is exempt. Same value as `gradlew_cmd.rs`.
+const MAX_FRAMES_PER_SEGMENT: usize = 10;
 
-fn is_framework_frame(trimmed: &str) -> bool {
-    FRAMEWORK_FRAME_PREFIXES
-        .iter()
-        .any(|p| trimmed.starts_with(p))
+/// Folding options for the user packages of the project being built: frames in
+/// those packages are always kept; with none known, only frames of known
+/// frameworks fold (conservative mode). See `stack_trace.rs`.
+fn fold_options(user_packages: &[String]) -> FoldOptions<'_> {
+    FoldOptions {
+        user_packages,
+        max_frames_per_segment: MAX_FRAMES_PER_SEGMENT,
+    }
+}
+
+/// [`StackTraceFolder`] behind mvnd's `[module] ` line prefix: the folder only
+/// sees plain stack-trace text (plan §5.1), so the prefix
+/// ([`strip_module_tag`], daemon only) is cut before feeding and put back on
+/// every line the folder releases — markers included, since they stand for
+/// lines that carried it. A change of prefix ends the current frame segment.
+/// Plain `mvn` lines are fed as they are.
+struct PrefixedFolder<'a> {
+    folder: StackTraceFolder<'a>,
+    daemon: bool,
+    prefix: String,
+}
+
+impl<'a> PrefixedFolder<'a> {
+    fn new(opts: FoldOptions<'a>, daemon: bool) -> Self {
+        Self {
+            folder: StackTraceFolder::new(opts),
+            daemon,
+            prefix: String::new(),
+        }
+    }
+
+    /// Feed `line` and write whatever the folder releases.
+    fn feed(&mut self, line: &str, out: &mut String) {
+        let core = strip_module_tag(line, self.daemon);
+        let prefix = &line[..line.len() - core.len()];
+        if prefix != self.prefix {
+            self.finish(out);
+            self.prefix = prefix.to_string();
+        }
+        let released = self.folder.feed_line(core);
+        self.write(released, out);
+    }
+
+    /// Write the lines the folder still holds (end of a trail / block / stream).
+    fn finish(&mut self, out: &mut String) {
+        let released = self.folder.finish();
+        self.write(released, out);
+    }
+
+    fn write(&self, lines: Vec<String>, out: &mut String) {
+        for l in lines {
+            out.push_str(&self.prefix);
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+}
+
+/// Fold a whole buffered block into `out`.
+fn fold_lines_into(lines: &[&str], opts: FoldOptions, daemon: bool, out: &mut String) {
+    let mut folder = PrefixedFolder::new(opts, daemon);
+    for l in lines {
+        folder.feed(l, out);
+    }
+    folder.finish(out);
+}
+
+// ── Output after the BUILD footer (fork: G13) ────────────────────────────────
+
+/// Whitelist keywords (proposal §5.3): a line carrying one must not vanish
+/// silently.
+fn has_whitelist_keyword(line: &str) -> bool {
+    [
+        "ERROR",
+        "FAILURE",
+        "Exception",
+        "Caused by:",
+        "BUILD FAILED",
+    ]
+    .iter()
+    .any(|k| line.contains(k))
+}
+
+/// The runner captures stdout and stderr separately and hands the filter
+/// stdout followed by stderr, so whatever the build wrote to stderr (a forked
+/// test JVM's Spring CONDITIONS EVALUATION REPORT, JVM warnings, a crash
+/// trace) arrives *after* Maven's `BUILD SUCCESS` / `BUILD FAILURE` footer —
+/// where no keep-list rule expects it. Upstream dropped it all silently.
+///
+/// After the footer, every line the keep-list does not keep and that is not
+/// Maven's own `[LEVEL]` output comes here: whitelist lines, exception headers
+/// and stack traces (folded) are kept in place, every other run of lines
+/// becomes one `… N lines omitted` marker at its position. Blank lines carry
+/// nothing and are neither kept nor counted.
+struct StderrTail<'a> {
+    saw_footer: bool,
+    after_footer: bool,
+    folder: StackTraceFolder<'a>,
+    omitted: usize,
+}
+
+impl<'a> StderrTail<'a> {
+    fn new(opts: FoldOptions<'a>) -> Self {
+        Self {
+            saw_footer: false,
+            after_footer: false,
+            folder: StackTraceFolder::new(opts),
+            omitted: 0,
+        }
+    }
+
+    /// Call first thing for every input line (`core` = its lane-stripped
+    /// view). The tail starts with the line *after* the footer; the footer
+    /// itself is Maven's.
+    fn observe(&mut self, core: &str) {
+        self.after_footer = self.saw_footer;
+        if BUILD_FOOT.is_match(core) {
+            self.saw_footer = true;
+        }
+    }
+
+    /// Takes a line the keep-list dropped. Returns `false` (not taken) before
+    /// the footer and for Maven's own `[LEVEL]` lines, which keep upstream's
+    /// handling.
+    fn take(&mut self, line: &str, core: &str, out: &mut String) -> bool {
+        if !self.after_footer || lane_rest_level(core).is_some() {
+            return false;
+        }
+        let released = self.folder.feed_line(line);
+        self.classify(released, out);
+        true
+    }
+
+    fn classify(&mut self, lines: Vec<String>, out: &mut String) {
+        static EXC_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r#"^(?:Exception in thread "[^"]*" )?(?:[A-Za-z_$][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error|Throwable)(?::|\s|$)"#,
+            )
+            .unwrap()
+        });
+        static FRAME_OR_MORE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"^(?:at \S+\(.*\)|\.\.\. \d+ (?:more|common frames omitted)|… \d+ frames omitted \(.*\))",
+            )
+            .unwrap()
+        });
+        for l in lines {
+            let t = l.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let keep = has_whitelist_keyword(t)
+                || t.starts_with("Suppressed:")
+                || EXC_HEADER.is_match(t)
+                || FRAME_OR_MORE.is_match(t);
+            if keep {
+                self.flush_gap(out);
+                out.push_str(&l);
+                out.push('\n');
+            } else {
+                self.omitted += 1;
+            }
+        }
+    }
+
+    fn flush_gap(&mut self, out: &mut String) {
+        match self.omitted {
+            0 => {}
+            1 => out.push_str("… 1 line omitted\n"),
+            n => out.push_str(&format!("… {n} lines omitted\n")),
+        }
+        self.omitted = 0;
+    }
+
+    fn finish(&mut self, out: &mut String) {
+        let released = self.folder.finish();
+        self.classify(released, out);
+        self.flush_gap(out);
+    }
 }
 
 /// Boilerplate `[ERROR]` lines Maven emits after `Failed to execute goal` —
@@ -616,9 +786,12 @@ fn keep_outside_block(line: &str, gate_building: bool) -> bool {
 ///     [`SurefireStep::FailingClose`] so the outer loop can decide whether to
 ///     emit (this seam enforces [`MAX_MVN_FAILING_CLASSES`])
 ///   - failure-trail handling for the exception/user-frame trail Surefire 3.x
-///     emits **after** the close line, terminated by a blank line. Framework
-///     frames (junit, jdk.proxy, java.base, etc.) are stripped from both the
-///     buffered block and the trail; user-code frames are preserved.
+///     emits **after** the close line, terminated by a blank line. Stack
+///     traces in both the buffered block and the trail go through
+///     [`StackTraceFolder`] (fork, G3): the throw site and user-package frames
+///     stay, runs of framework frames become `… N frames omitted (groups)`.
+///     The trail streams through a per-lane folder that is flushed whenever the
+///     trail ends (blank terminator, next `Running`, end of input).
 ///   - multi-failure classes: Surefire 3.x emits one blank-separated detail
 ///     block per failing test under a single CLOSE line. When a trail ends at
 ///     a blank line, `trail_rearm` remembers the keep/drop decision so the
@@ -643,6 +816,12 @@ struct SurefireBlock<'a> {
     /// `commit_failing`/`drop_failing` — never by raw lines, which reach the
     /// lane only via routing fallback and can't speak for the trail.
     trail_rearm: Option<bool>,
+    /// Folding options for blocks committed by this lane.
+    opts: FoldOptions<'a>,
+    /// Streams the kept failure trail; holds back at most the current frame
+    /// segment. Never fed while `drop_trail` is set.
+    trail_folder: PrefixedFolder<'a>,
+    daemon: bool,
 }
 
 enum SurefireStep<'a> {
@@ -661,7 +840,7 @@ enum SurefireStep<'a> {
 }
 
 impl<'a> SurefireBlock<'a> {
-    fn new() -> Self {
+    fn new(opts: FoldOptions<'a>, daemon: bool) -> Self {
         Self {
             block_lines: Vec::new(),
             block_running: None,
@@ -669,7 +848,16 @@ impl<'a> SurefireBlock<'a> {
             failure_trail: false,
             drop_trail: false,
             trail_rearm: None,
+            opts,
+            trail_folder: PrefixedFolder::new(opts, daemon),
+            daemon,
         }
+    }
+
+    /// Release what the trail folder still holds, before whatever ends the
+    /// trail is written.
+    fn flush_trail(&mut self, out: &mut String) {
+        self.trail_folder.finish(out);
     }
 
     /// Matching is done on `core` (the module-prefix-stripped view of the
@@ -703,6 +891,8 @@ impl<'a> SurefireBlock<'a> {
             if self.in_block {
                 self.flush_open_block_as_keep(out);
             }
+            // A trail the next class cut short (no blank terminator).
+            self.flush_trail(out);
             self.block_lines.clear();
             self.block_running = Some(line);
             self.in_block = true;
@@ -772,6 +962,7 @@ impl<'a> SurefireBlock<'a> {
             // it's just more trail content.
             if is_blank_separator(core) && (keyed || is_root) {
                 if !self.drop_trail {
+                    self.flush_trail(out);
                     out.push('\n');
                 }
                 // Arm re-entry: a following per-test subline belongs to the
@@ -781,15 +972,10 @@ impl<'a> SurefireBlock<'a> {
                 self.drop_trail = false;
                 return SurefireStep::Consumed;
             }
-            let t = core.trim_start();
-            if t.starts_with("at ") && is_framework_frame(t) {
-                return SurefireStep::Consumed;
-            }
             if self.drop_trail {
                 return SurefireStep::Consumed;
             }
-            out.push_str(line);
-            out.push('\n');
+            self.trail_folder.feed(line, out);
             return SurefireStep::Consumed;
         }
 
@@ -837,9 +1023,9 @@ impl<'a> SurefireBlock<'a> {
         self.trail_rearm = None;
     }
 
-    /// Commit a `FailingClose` to `out`: writes `running`, then `lines` (with
-    /// framework frames stripped), then `close`. Enables `failure_trail` so
-    /// the post-close exception/user-frame trail is preserved.
+    /// Commit a `FailingClose` to `out`: writes `running`, then `lines` (stack
+    /// traces folded), then `close`. Enables `failure_trail` so the post-close
+    /// exception/user-frame trail is preserved.
     fn commit_failing(
         &mut self,
         out: &mut String,
@@ -851,14 +1037,7 @@ impl<'a> SurefireBlock<'a> {
             out.push_str(r);
             out.push('\n');
         }
-        for l in lines {
-            let t = l.trim_start();
-            if t.starts_with("at ") && is_framework_frame(t) {
-                continue;
-            }
-            out.push_str(l);
-            out.push('\n');
-        }
+        fold_lines_into(lines, self.opts, self.daemon, out);
         out.push_str(close);
         out.push('\n');
         self.failure_trail = true;
@@ -869,6 +1048,7 @@ impl<'a> SurefireBlock<'a> {
     /// End-of-stream flush: if a block opened and never closed (truncated
     /// output), surface what we have rather than dropping it silently.
     fn finish(&mut self, out: &mut String) {
+        self.flush_trail(out);
         if self.in_block {
             self.flush_open_block_as_keep(out);
         }
@@ -879,10 +1059,8 @@ impl<'a> SurefireBlock<'a> {
             out.push_str(r);
             out.push('\n');
         }
-        for l in self.block_lines.drain(..) {
-            out.push_str(l);
-            out.push('\n');
-        }
+        let lines = std::mem::take(&mut self.block_lines);
+        fold_lines_into(&lines, self.opts, self.daemon, out);
         self.in_block = false;
     }
 }
@@ -1083,9 +1261,9 @@ struct SurefireLane<'a> {
 }
 
 impl<'a> SurefireLane<'a> {
-    fn new() -> Self {
+    fn new(opts: FoldOptions<'a>, daemon: bool) -> Self {
         Self {
-            block: SurefireBlock::new(),
+            block: SurefireBlock::new(opts, daemon),
             keep_continuation: false,
             in_summary: false,
             dropped: 0,
@@ -1106,6 +1284,9 @@ impl<'a> SurefireLane<'a> {
 struct Lanes<'a> {
     lanes: Vec<(&'a str, SurefireLane<'a>)>,
     hot: usize,
+    /// Folding options every lane's block machine gets.
+    opts: FoldOptions<'a>,
+    daemon: bool,
 }
 
 /// Index of the root (untagged, `""`) lane — always 0, by construction of
@@ -1113,10 +1294,12 @@ struct Lanes<'a> {
 const ROOT_LANE: usize = 0;
 
 impl<'a> Lanes<'a> {
-    fn new() -> Self {
+    fn new(opts: FoldOptions<'a>, daemon: bool) -> Self {
         Self {
-            lanes: vec![("", SurefireLane::new())],
+            lanes: vec![("", SurefireLane::new(opts, daemon))],
             hot: 0,
+            opts,
+            daemon,
         }
     }
 
@@ -1153,7 +1336,8 @@ impl<'a> Lanes<'a> {
                     return self.raw_owner().map(|i| (i, false));
                 }
                 if self.lanes.len() < MAX_LANES {
-                    self.lanes.push((k, SurefireLane::new()));
+                    self.lanes
+                        .push((k, SurefireLane::new(self.opts, self.daemon)));
                     return Some((self.lanes.len() - 1, true));
                 }
                 // A confirmed new module, but the lane cap is already full:
@@ -1390,23 +1574,34 @@ fn drive_surefire_line<'a>(
 ///
 /// English-footer guard: if no `BUILD SUCCESS`/`BUILD FAILURE` line is present,
 /// return the ANSI-stripped raw input (non-English locale or truncated output).
-pub fn filter_surefire(raw: &str, daemon: bool) -> String {
-    filter_surefire_with_cap(raw, MAX_MVN_FAILING_CLASSES, daemon)
+///
+/// `user_packages`: the project's own packages, whose stack frames are never
+/// folded (empty = conservative mode, see [`fold_options`]).
+pub fn filter_surefire(raw: &str, daemon: bool, user_packages: &[String]) -> String {
+    filter_surefire_with_cap(raw, MAX_MVN_FAILING_CLASSES, daemon, user_packages)
 }
 
-fn filter_surefire_with_cap(raw: &str, cap: usize, daemon: bool) -> String {
+fn filter_surefire_with_cap(
+    raw: &str,
+    cap: usize,
+    daemon: bool,
+    user_packages: &[String],
+) -> String {
     let stripped = strip_ansi(raw);
     if !has_english_footer(&stripped) {
         return stripped;
     }
 
+    let opts = fold_options(user_packages);
     let mut out = String::new();
-    let mut lanes = Lanes::new();
+    let mut lanes = Lanes::new(opts, daemon);
     let mut classes = FailingClassCap::new(cap);
     let mut summary = FailuresSummaryCap::new(cap, daemon);
     let mut in_reactor_summary = false;
+    let mut tail = StderrTail::new(opts);
 
     for line in stripped.lines() {
+        tail.observe(split_lane(line, daemon).1);
         let (idx, core, keyed) = match drive_surefire_line(
             &mut lanes,
             line,
@@ -1487,9 +1682,12 @@ fn filter_surefire_with_cap(raw: &str, cap: usize, daemon: bool) -> String {
         if keyed || idx == ROOT_LANE {
             lanes.get(idx).keep_continuation = false;
         }
+        // Not kept: after the footer it is stderr and must not vanish silently.
+        tail.take(line, core, &mut out);
     }
 
     lanes.finish(&mut out);
+    tail.finish(&mut out);
     lanes.finish_summaries(&mut out);
     classes.finish(&mut out);
     out
@@ -1517,13 +1715,18 @@ pub fn filter_compile(raw: &str, daemon: bool) -> String {
     // never opens Surefire blocks, so `route` resolves raw lines to the unique
     // armed lane (or preserves them verbatim when several lanes are armed).
     // `daemon` gates the whole lane layer — see `split_lane`.
-    let mut lanes = Lanes::new();
+    // Compile output carries no test stack traces, so folding (only used for
+    // a stack in the stderr tail) runs in conservative mode.
+    let opts = fold_options(&[]);
+    let mut lanes = Lanes::new(opts, daemon);
     let mut seen_warnings: HashSet<String> = HashSet::new();
+    let mut tail = StderrTail::new(opts);
 
     for line in stripped.lines() {
         // Classify on the module-prefix-stripped view; emit the original so
         // module identity survives in mvnd parallel reactors.
         let (key, core) = split_lane(line, daemon);
+        tail.observe(core);
         let (idx, keyed) = match lanes.route(key, core) {
             Some(v) => v,
             // Reachable when two modules are armed concurrently (a tie):
@@ -1626,8 +1829,10 @@ pub fn filter_compile(raw: &str, daemon: bool) -> String {
         if keyed || idx == ROOT_LANE {
             lanes.get(idx).keep_continuation = false;
         }
+        tail.take(line, core, &mut out);
     }
 
+    tail.finish(&mut out);
     out
 }
 
@@ -1639,19 +1844,26 @@ pub fn filter_compile(raw: &str, daemon: bool) -> String {
 /// `[INFO] Running …` line is seen, switches back on `Tests run:` close.
 /// Outside any Surefire block, applies the unified keep-list (compile keepers
 /// + install/artifact lines).
-pub fn filter_package(raw: &str, daemon: bool) -> String {
-    filter_package_with_cap(raw, MAX_MVN_FAILING_CLASSES, daemon)
+pub fn filter_package(raw: &str, daemon: bool, user_packages: &[String]) -> String {
+    filter_package_with_cap(raw, MAX_MVN_FAILING_CLASSES, daemon, user_packages)
 }
 
-fn filter_package_with_cap(raw: &str, cap: usize, daemon: bool) -> String {
+fn filter_package_with_cap(
+    raw: &str,
+    cap: usize,
+    daemon: bool,
+    user_packages: &[String],
+) -> String {
     let stripped = strip_ansi(raw);
     if !has_english_footer(&stripped) {
         return stripped;
     }
 
+    let opts = fold_options(user_packages);
     let mut out = String::new();
+    let mut tail = StderrTail::new(opts);
     // Per-module lanes + raw-line routing: see drive_surefire_line.
-    let mut lanes = Lanes::new();
+    let mut lanes = Lanes::new(opts, daemon);
     let mut classes = FailingClassCap::new(cap);
     let mut summary = FailuresSummaryCap::new(cap, daemon);
     let mut in_reactor_summary = false;
@@ -1660,6 +1872,7 @@ fn filter_package_with_cap(raw: &str, cap: usize, daemon: bool) -> String {
     let mut seen_warnings: HashSet<String> = HashSet::new();
 
     for line in stripped.lines() {
+        tail.observe(split_lane(line, daemon).1);
         let (idx, core, keyed) = match drive_surefire_line(
             &mut lanes,
             line,
@@ -1740,9 +1953,11 @@ fn filter_package_with_cap(raw: &str, cap: usize, daemon: bool) -> String {
         if keyed || idx == ROOT_LANE {
             lanes.get(idx).keep_continuation = false;
         }
+        tail.take(line, core, &mut out);
     }
 
     lanes.finish(&mut out);
+    tail.finish(&mut out);
     lanes.finish_summaries(&mut out);
     classes.finish(&mut out);
     out
@@ -1791,10 +2006,10 @@ fn strip_module_tag(line: &str, daemon: bool) -> &str {
 ///   <<< FAILURE! -- in FQN`), the per-test failure subline, exception class,
 ///   user-code stack frames, the failure summary block (`[ERROR] Failures:`,
 ///   indented entries, aggregate `Tests run: N, Failures: F, …`), and the
-///   `[ERROR] Failed to execute goal` terminator. Drops framework stack
-///   frames and the post-failure boilerplate block (`See …`, `[Help 1]`,
-///   `Re-run Maven`, `To see the full stack trace`, etc.).
-pub fn filter_quiet(raw: &str, daemon: bool) -> String {
+///   `[ERROR] Failed to execute goal` terminator. Folds framework stack
+///   frames (fork, G3) and drops the post-failure boilerplate block (`See …`,
+///   `[Help 1]`, `Re-run Maven`, `To see the full stack trace`, etc.).
+pub fn filter_quiet(raw: &str, daemon: bool, user_packages: &[String]) -> String {
     let stripped = strip_ansi(raw);
     if stripped.trim().is_empty() {
         return String::new();
@@ -1802,11 +2017,17 @@ pub fn filter_quiet(raw: &str, daemon: bool) -> String {
 
     let mut out = String::new();
     let mut failure_trail = false;
+    let mut folder = PrefixedFolder::new(fold_options(user_packages), daemon);
 
     for line in stripped.lines() {
         // mvnd prefixes each parallel module's own log lines with `[module] `;
         // classify on the unprefixed shape, emit the line as it arrived.
         let core = strip_module_tag(line, daemon);
+
+        // Whatever ends a trail: release the frames the folder holds first.
+        if failure_trail && (CLOSE.is_match(core) || is_per_test_subline(core)) {
+            folder.finish(&mut out);
+        }
 
         // Surefire close-line for a failed class — keep + enter failure trail.
         if CLOSE.is_match(core) {
@@ -1825,7 +2046,7 @@ pub fn filter_quiet(raw: &str, daemon: bool) -> String {
             continue;
         }
 
-        // Failure-trail body: exception class, user-code frames; drop framework frames.
+        // Failure-trail body: exception class, frames (folded).
         if failure_trail {
             // A module's own blank line terminates its trail. mvnd's
             // terminator carries the module prefix and is emitted as it
@@ -1833,6 +2054,7 @@ pub fn filter_quiet(raw: &str, daemon: bool) -> String {
             // means emitting exactly that — including when the terminator is
             // whitespace-only rather than empty.
             if core.trim().is_empty() {
+                folder.finish(&mut out);
                 if daemon {
                     out.push_str(line);
                 }
@@ -1840,12 +2062,7 @@ pub fn filter_quiet(raw: &str, daemon: bool) -> String {
                 failure_trail = false;
                 continue;
             }
-            let t = core.trim_start();
-            if t.starts_with("at ") && is_framework_frame(t) {
-                continue;
-            }
-            out.push_str(line);
-            out.push('\n');
+            folder.feed(line, &mut out);
             continue;
         }
 
@@ -1873,6 +2090,7 @@ pub fn filter_quiet(raw: &str, daemon: bool) -> String {
         out.push('\n');
     }
 
+    folder.finish(&mut out);
     out
 }
 
@@ -1927,6 +2145,19 @@ pub fn run_daemon(args: &[String], verbose: u8) -> Result<i32> {
     run_tool(args, true, verbose)
 }
 
+/// The project's own packages, for stack-trace folding: inferred from the
+/// working directory's `pom.xml` (or the `[jvm]` config fallback); empty —
+/// conservative mode — when neither yields any.
+fn user_packages() -> Vec<String> {
+    let Ok(cwd) = user_dirs::current_dir() else {
+        return Vec::new();
+    };
+    match detect_user_packages(&cwd) {
+        UserPackages::Configured(p) | UserPackages::Inferred(p) => p,
+        UserPackages::Unknown => Vec::new(),
+    }
+}
+
 fn run_tool(args: &[String], daemon: bool, verbose: u8) -> Result<i32> {
     let tool = mvn_binary(daemon);
     let args_display = display_args(args);
@@ -1936,20 +2167,26 @@ fn run_tool(args: &[String], daemon: bool, verbose: u8) -> Result<i32> {
             let osargs: Vec<OsString> = args.iter().map(OsString::from).collect();
             runner::run_passthrough(tool, &osargs, verbose)
         }
-        MvnRoute::Quiet => runner::run_filtered(
-            new_mvn_command(args, daemon),
-            tool,
-            &args_display,
-            |raw: &str| filter_quiet(raw, daemon),
-            RunOptions::with_tee("mvn_quiet").always_recall(),
-        ),
-        MvnRoute::Filtered(MvnPhase::Test) => runner::run_filtered(
-            new_mvn_command(args, daemon),
-            tool,
-            &args_display,
-            move |raw: &str| filter_surefire(raw, daemon),
-            RunOptions::with_tee("mvn_test").always_recall(),
-        ),
+        MvnRoute::Quiet => {
+            let pkgs = user_packages();
+            runner::run_filtered(
+                new_mvn_command(args, daemon),
+                tool,
+                &args_display,
+                move |raw: &str| filter_quiet(raw, daemon, &pkgs),
+                RunOptions::with_tee("mvn_quiet").always_recall(),
+            )
+        }
+        MvnRoute::Filtered(MvnPhase::Test) => {
+            let pkgs = user_packages();
+            runner::run_filtered(
+                new_mvn_command(args, daemon),
+                tool,
+                &args_display,
+                move |raw: &str| filter_surefire(raw, daemon, &pkgs),
+                RunOptions::with_tee("mvn_test").always_recall(),
+            )
+        }
         MvnRoute::Filtered(MvnPhase::Compile) => runner::run_filtered(
             new_mvn_command(args, daemon),
             tool,
@@ -1957,13 +2194,16 @@ fn run_tool(args: &[String], daemon: bool, verbose: u8) -> Result<i32> {
             move |raw: &str| filter_compile(raw, daemon),
             RunOptions::with_tee("mvn_compile").always_recall(),
         ),
-        MvnRoute::Filtered(MvnPhase::Package) => runner::run_filtered(
-            new_mvn_command(args, daemon),
-            tool,
-            &args_display,
-            move |raw: &str| filter_package(raw, daemon),
-            RunOptions::with_tee("mvn_package").always_recall(),
-        ),
+        MvnRoute::Filtered(MvnPhase::Package) => {
+            let pkgs = user_packages();
+            runner::run_filtered(
+                new_mvn_command(args, daemon),
+                tool,
+                &args_display,
+                move |raw: &str| filter_package(raw, daemon, &pkgs),
+                RunOptions::with_tee("mvn_package").always_recall(),
+            )
+        }
     }
 }
 
@@ -2006,7 +2246,7 @@ mod tests {
             ));
         }
         i.push_str("[INFO] BUILD SUCCESS\n");
-        let o = filter_surefire(&i, true);
+        let o = filter_surefire(&i, true, &[]);
         assert!(
             !o.contains("Building segment"),
             "app-log spam shaped like a Building header is dropped on a tagged lane; got:\n{o}"
@@ -2035,7 +2275,7 @@ mod tests {
     #[test]
     fn daemon_mode_building_keeper_keeps_real_module_header() {
         let i = include_str!("../../../tests/fixtures/mvnd_reactor_pass_raw.txt");
-        let o = filter_package(i, true);
+        let o = filter_package(i, true, &[]);
         assert!(
             o.contains("Building child-a 1.0.0-SNAPSHOT")
                 && o.contains("Building child-b 1.0.0-SNAPSHOT"),
@@ -2065,7 +2305,7 @@ mod tests {
             ));
         }
         i.push_str("[INFO] BUILD SUCCESS\n");
-        let o = filter_surefire(&i, true);
+        let o = filter_surefire(&i, true, &[]);
         assert!(
             !o.contains("widget pipeline"),
             "multi-word Running-shaped app log lines are dropped, not kept via a \
@@ -2098,7 +2338,7 @@ mod tests {
                   java.lang.AssertionError: boom\n\
                   \tat com.example.rtk.AFailTest.foo(AFailTest.java:10)\n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         let running = o
             .find("Running com.example.rtk.AFailTest")
             .expect("Running kept");
@@ -2124,7 +2364,7 @@ mod tests {
                   [child-a] [INFO] Running com.example.rtk.AFailTest\n\
                   [child-a] [ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.02 s <<< FAILURE! -- in com.example.rtk.AFailTest\n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         assert!(
             o.contains("Running com.example.rtk.AFailTest"),
             "a genuine class-start line opens the lane and is kept with its failing \
@@ -2147,7 +2387,7 @@ mod tests {
             ));
         }
         i.push_str("[INFO] BUILD SUCCESS\n");
-        let o = filter_surefire(&i, true);
+        let o = filter_surefire(&i, true, &[]);
         assert_eq!(
             o.matches("of the data pipeline").count(),
             0,
@@ -2190,7 +2430,7 @@ mod tests {
                 block("a", "surefire:3.5.5:test (default-test)", "A"),
                 block("b", b_banner, "B"),
             );
-            let o = filter_package_with_cap(&i, 2, true);
+            let o = filter_package_with_cap(&i, 2, true, &[]);
             assert_eq!(
                 o.matches("boom ").count(),
                 2,
@@ -2217,7 +2457,7 @@ mod tests {
                   [a] [ERROR]   C2:22 boom C2\n\
                   [a] [ERROR] Tests run: 3, Failures: 3, Errors: 0, Skipped: 0\n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_package_with_cap(i, 2, true);
+        let o = filter_package_with_cap(i, 2, true, &[]);
         assert_eq!(
             o.matches("boom ").count(),
             4,
@@ -2242,14 +2482,16 @@ mod tests {
             .map(|l| format!("[child-a] {l}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let o = filter_quiet(&tagged, true);
+        let o = filter_quiet(&tagged, true, &[]);
         assert!(
             o.contains("com.example.a.T.x(T.java:42)"),
             "user-code frame kept; got:\n{o}"
         );
+        // The throw site is the first frame of its segment, which folding
+        // always keeps (fork, G3) — and it keeps its module prefix.
         assert!(
-            !o.contains("AssertionUtils.fail"),
-            "framework frame dropped; got:\n{o}"
+            o.contains("[child-a] \tat org.junit.jupiter.api.AssertionUtils.fail("),
+            "throw site kept with its prefix; got:\n{o}"
         );
         assert!(!o.contains("[Help 1]"), "boilerplate dropped; got:\n{o}");
         // Strongest form of the claim: strip the prefix back off and the two
@@ -2259,7 +2501,7 @@ mod tests {
             .map(|l| l.strip_prefix("[child-a] ").unwrap_or(l).trim_end())
             .collect::<Vec<_>>()
             .join("\n");
-        let expected: String = filter_quiet(plain, false)
+        let expected: String = filter_quiet(plain, false, &[])
             .lines()
             .map(str::trim_end)
             .collect::<Vec<_>>()
@@ -2285,7 +2527,7 @@ mod tests {
                   [main] [ERROR] Re-run Maven with the flag we documented\n\
                   [worker-1] [ERROR] For more information about the widget cache\n\
                   [ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.5.5:test\n";
-        let o = filter_quiet(i, false);
+        let o = filter_quiet(i, false, &[]);
         for want in [
             "See https://docs.example.com/troubleshoot",
             "Re-run Maven with the flag we documented",
@@ -2314,7 +2556,7 @@ mod tests {
                   [child-a] java.lang.AssertionError: boom\n\
                   [child-a] \tat com.example.T.x(T.java:42)\n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         for want in [
             "Running Regression Tests",
             "Tests run: 3, Failures: 1",
@@ -2335,10 +2577,10 @@ mod tests {
     // `fn(&str, usize) -> String` call shape. `_plain` == real `mvn`
     // (`daemon == false`, base parity by construction); `_daemon` == `mvnd`.
     fn filter_surefire_plain(raw: &str) -> String {
-        filter_surefire(raw, false)
+        filter_surefire(raw, false, &[])
     }
     fn filter_surefire_daemon(raw: &str) -> String {
-        filter_surefire(raw, true)
+        filter_surefire(raw, true, &[])
     }
     fn filter_compile_plain(raw: &str) -> String {
         filter_compile(raw, false)
@@ -2347,22 +2589,22 @@ mod tests {
         filter_compile(raw, true)
     }
     fn filter_package_plain(raw: &str) -> String {
-        filter_package(raw, false)
+        filter_package(raw, false, &[])
     }
     fn filter_package_daemon(raw: &str) -> String {
-        filter_package(raw, true)
+        filter_package(raw, true, &[])
     }
     fn filter_surefire_with_cap_plain(raw: &str, cap: usize) -> String {
-        filter_surefire_with_cap(raw, cap, false)
+        filter_surefire_with_cap(raw, cap, false, &[])
     }
     fn filter_surefire_with_cap_daemon(raw: &str, cap: usize) -> String {
-        filter_surefire_with_cap(raw, cap, true)
+        filter_surefire_with_cap(raw, cap, true, &[])
     }
     fn filter_package_with_cap_plain(raw: &str, cap: usize) -> String {
-        filter_package_with_cap(raw, cap, false)
+        filter_package_with_cap(raw, cap, false, &[])
     }
     fn filter_package_with_cap_daemon(raw: &str, cap: usize) -> String {
-        filter_package_with_cap(raw, cap, true)
+        filter_package_with_cap(raw, cap, true, &[])
     }
 
     /// Cold-preclear finding #2 (upstream PR #3199, third review round),
@@ -2780,7 +3022,7 @@ mod tests {
     #[test]
     fn mvnd_reactor_pass_keeps_summary_drops_daemon_noise() {
         let i = include_str!("../../../tests/fixtures/mvnd_reactor_pass_raw.txt");
-        let o = filter_package(i, true);
+        let o = filter_package(i, true, &[]);
         assert!(o.contains("[INFO] Reactor Summary for multi-module-skeleton 1.0.0-SNAPSHOT:"));
         assert!(o.contains("child-a ............................................ SUCCESS"));
         assert!(o.contains("child-b ............................................ SUCCESS"));
@@ -2801,7 +3043,7 @@ mod tests {
     #[test]
     fn mvnd_reactor_pass_savings() {
         let i = include_str!("../../../tests/fixtures/mvnd_reactor_pass_raw.txt");
-        let o = filter_package(i, true);
+        let o = filter_package(i, true, &[]);
         let savings = 100.0 - (count_tokens(&o) as f64 / count_tokens(i) as f64 * 100.0);
         assert!(savings >= 60.0, "expected >=60% savings, got {savings:.1}%");
     }
@@ -2812,7 +3054,7 @@ mod tests {
     #[test]
     fn mvnd_test_fail_preserves_failures() {
         let i = include_str!("../../../tests/fixtures/mvnd_test_fail_raw.txt");
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         assert!(o.contains("[INFO] Running com.example.rtk.BoomTest"));
         assert!(o.contains("[INFO] Running com.example.rtk.CalcTest"));
         assert!(o.contains("failOne: addition should equal five ==> expected: <5> but was: <4>"));
@@ -2834,7 +3076,7 @@ mod tests {
     #[test]
     fn mvnd_test_fail_savings() {
         let i = include_str!("../../../tests/fixtures/mvnd_test_fail_raw.txt");
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         let savings = 100.0 - (count_tokens(&o) as f64 / count_tokens(i) as f64 * 100.0);
         assert!(savings >= 60.0, "expected >=60% savings, got {savings:.1}%");
     }
@@ -2849,7 +3091,7 @@ mod tests {
     #[test]
     fn mvnd_parallel_reactor_fail_preserves_diagnostics() {
         let i = include_str!("../../../tests/fixtures/mvnd_reactor_fail_raw.txt");
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         assert!(o.contains("[child-a] [INFO] Running com.example.rtk.ParallelFailTest"));
         assert!(o.contains(
             "[child-a] [ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed:"
@@ -2869,9 +3111,12 @@ mod tests {
         assert!(!o.contains("PassBetaTest"));
         assert!(!o.contains("PassGammaTest"));
         assert!(!o.contains("PassAlphaTest"));
-        // Framework frames, daemon chatter, and boilerplate are dropped.
-        assert!(!o.contains("at org.junit.jupiter"));
+        // Framework frames fold (the throw site stays — fork, G3); daemon
+        // chatter and boilerplate are dropped.
+        assert_eq!(o.matches("at org.junit.jupiter").count(), 1, "{o}");
+        assert!(o.contains("\t… 4 frames omitted (junit)\n"));
         assert!(!o.contains("at java.base/"));
+        assert!(o.contains("\t… 3 frames omitted (jdk)\n"));
         assert!(!o.contains("Processing build on daemon"));
         assert!(!o.contains("Re-run Maven"));
     }
@@ -2879,7 +3124,7 @@ mod tests {
     #[test]
     fn mvnd_parallel_reactor_fail_savings() {
         let i = include_str!("../../../tests/fixtures/mvnd_reactor_fail_raw.txt");
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         let savings = 100.0 - (count_tokens(&o) as f64 / count_tokens(i) as f64 * 100.0);
         assert!(savings >= 60.0, "expected >=60% savings, got {savings:.1}%");
     }
@@ -3185,7 +3430,7 @@ mod tests {
             "[ERROR] Tests run: 12, Failures: 12, Errors: 0, Skipped: 0\n[INFO] BUILD FAILURE\n",
         );
 
-        let o = filter_package(&i, false);
+        let o = filter_package(&i, false, &[]);
         assert_eq!(
             o.matches("boom u").count(),
             10,
@@ -3310,7 +3555,7 @@ mod tests {
             "[ERROR] Tests run: 0, Failures: 0, Errors: 12, Skipped: 0\n[INFO] BUILD FAILURE\n",
         );
 
-        let o = filter_package(&i, false);
+        let o = filter_package(&i, false, &[]);
         assert_eq!(
             o.matches("boom u").count(),
             10,
@@ -3356,7 +3601,7 @@ mod tests {
                   [child-a] [ERROR] Tests run: 2, Failures: 2, Errors: 0, Skipped: 0\n\
                   [child-b] [ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0\n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_package_with_cap(i, 2, true);
+        let o = filter_package_with_cap(i, 2, true, &[]);
         assert!(
             o.contains("entryA1") && o.contains("entryA2"),
             "child-a's two entries fill the shared cap=2 budget; got:\n{o}"
@@ -4003,21 +4248,21 @@ mod tests {
     fn mvnd_reactor_pass_full_output() {
         let i = include_str!("../../../tests/fixtures/mvnd_reactor_pass_raw.txt");
         let expected = include_str!("../../../tests/fixtures/mvnd_reactor_pass_expected.txt");
-        assert_eq!(filter_package(i, true), expected);
+        assert_eq!(filter_package(i, true, &[]), expected);
     }
 
     #[test]
     fn mvnd_test_fail_full_output() {
         let i = include_str!("../../../tests/fixtures/mvnd_test_fail_raw.txt");
         let expected = include_str!("../../../tests/fixtures/mvnd_test_fail_expected.txt");
-        assert_eq!(filter_surefire(i, true), expected);
+        assert_eq!(filter_surefire(i, true, &[]), expected);
     }
 
     #[test]
     fn mvnd_parallel_reactor_fail_full_output() {
         let i = include_str!("../../../tests/fixtures/mvnd_reactor_fail_raw.txt");
         let expected = include_str!("../../../tests/fixtures/mvnd_reactor_fail_expected.txt");
-        assert_eq!(filter_surefire(i, true), expected);
+        assert_eq!(filter_surefire(i, true, &[]), expected);
     }
 
     #[test]
@@ -4056,7 +4301,7 @@ mod tests {
     #[test]
     fn filter_surefire_pass_output_compact() {
         let i = include_str!("../../../tests/fixtures/mvn_test_pass_slice_raw.txt");
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         // Passing fixture has 5 close lines; all should be dropped (no per-class line in output).
         assert!(!o.contains("Running org.apache.commons.cli.help.UtilTest"));
         assert!(!o.contains("Time elapsed: 1.023 s -- in"));
@@ -4071,7 +4316,7 @@ mod tests {
     #[test]
     fn filter_surefire_fail_keeps_signal() {
         let i = include_str!("../../../tests/fixtures/mvn_test_fail_slice_raw.txt");
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(o.contains("BUILD FAILURE"));
         assert!(o.contains("Failures: 1"));
     }
@@ -4079,7 +4324,7 @@ mod tests {
     #[test]
     fn surefire_drops_passing_block() {
         let i = include_str!("../../../tests/fixtures/mvn_test_pass_slice_raw.txt");
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(
             !o.contains("at org.junit."),
             "framework frames stripped; got:\n{}",
@@ -4101,7 +4346,7 @@ mod tests {
     #[test]
     fn surefire_preserves_failing_signal() {
         let i = include_str!("../../../tests/fixtures/mvn_test_fail_slice_raw.txt");
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(
             o.contains("Failures: 1"),
             "failing aggregate preserved; got:\n{}",
@@ -4117,9 +4362,16 @@ mod tests {
             "user-code frame preserved; got:\n{}",
             o
         );
+        // Framework frames fold; only the throw site stays (fork, G3).
+        assert_eq!(
+            o.matches("at org.junit.").count(),
+            1,
+            "only the throw-site junit frame survives; got:\n{}",
+            o
+        );
         assert!(
-            !o.contains("at org.junit."),
-            "framework frames stripped in failing block; got:\n{}",
+            o.contains("\t… 5 frames omitted (junit)\n"),
+            "framework frames folded into a marker; got:\n{}",
             o
         );
     }
@@ -4129,7 +4381,7 @@ mod tests {
     #[test]
     fn surefire_matches_legacy_2x_close_line() {
         let i = "[INFO] -----< x >-----\n[INFO] Running x.Foo\n[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.123 s - in x.Foo\n[INFO] BUILD SUCCESS\n";
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         // CLOSE matched → passing block dropped silently.
         assert!(
             !o.contains("Running x.Foo"),
@@ -4144,7 +4396,7 @@ mod tests {
     #[test]
     fn surefire_matches_warning_skipped_close_line() {
         let i = "[INFO] -----< x >-----\n[INFO] Running x.Skip\n[WARNING] Tests run: 5, Failures: 0, Errors: 0, Skipped: 5, Time elapsed: 0.010 s -- in x.Skip\n[INFO] BUILD SUCCESS\n";
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(
             !o.contains("Running x.Skip"),
             "[WARNING] close-line matched; block dropped; got:\n{}",
@@ -4164,9 +4416,10 @@ mod tests {
                  org.opentest4j.AssertionFailedError: expected: <a> but was: <b>\n\
                  \tat x.Foo.bar(Foo.java:25)\n\
                  \tat org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1)\n\
+                 \tat org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:2)\n\
                  \n\
                  [INFO] BUILD FAILURE\n";
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(
             o.contains("AssertionFailedError"),
             "exception preserved; got:\n{}",
@@ -4177,9 +4430,17 @@ mod tests {
             "user frame preserved; got:\n{}",
             o
         );
+        // Fork (G3): framework frames fold into a counted marker instead of
+        // vanishing (a lone framework frame would stay verbatim — a marker is
+        // no shorter — hence two here).
         assert!(
             !o.contains("at org.junit."),
-            "framework frame stripped in trail; got:\n{}",
+            "framework frames folded in trail; got:\n{}",
+            o
+        );
+        assert!(
+            o.contains("\t… 2 frames omitted (junit)\n"),
+            "fold marker in trail; got:\n{}",
             o
         );
     }
@@ -4193,7 +4454,7 @@ mod tests {
     #[test]
     fn surefire_keeps_all_failures_in_multi_failure_class() {
         let i = include_str!("../../../tests/fixtures/mvn_test_multifail_slice_raw.txt");
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(
             o.contains("AssertionFailedError: failOne: addition should equal five"),
             "first failure message preserved; got:\n{}",
@@ -4214,15 +4475,24 @@ mod tests {
             "second user frame preserved; got:\n{}",
             o
         );
-        assert!(
-            !o.contains("at org.junit."),
-            "junit frames stripped; got:\n{}",
-            o
+        assert_multi_failure_frames_folded(&o);
+    }
+
+    /// Fork (G3): in the multifail slice, junit frames fold except the one
+    /// throw site (`failOne`'s assertion), jdk frames all fold (none is a
+    /// throw site), and each of the three per-test blocks carries a marker.
+    fn assert_multi_failure_frames_folded(o: &str) {
+        assert_eq!(
+            o.matches("at org.junit.").count(),
+            1,
+            "only the throw-site junit frame survives; got:\n{o}"
         );
-        assert!(
-            !o.contains("at java.base/"),
-            "jdk frames stripped; got:\n{}",
-            o
+        assert!(o.contains("\t… 4 frames omitted (junit)\n"), "got:\n{o}");
+        assert!(!o.contains("at java.base/"), "jdk frames folded; got:\n{o}");
+        assert_eq!(
+            o.matches("\t… 3 frames omitted (jdk)\n").count(),
+            3,
+            "one jdk marker per per-test block; got:\n{o}"
         );
     }
 
@@ -4231,7 +4501,7 @@ mod tests {
     #[test]
     fn package_keeps_all_failures_in_multi_failure_class() {
         let i = include_str!("../../../tests/fixtures/mvn_test_multifail_slice_raw.txt");
-        let o = filter_package(i, false);
+        let o = filter_package(i, false, &[]);
         assert!(
             o.contains("AssertionFailedError: failOne: addition should equal five"),
             "first failure message preserved; got:\n{}",
@@ -4242,16 +4512,7 @@ mod tests {
             "second failure message preserved; got:\n{}",
             o
         );
-        assert!(
-            !o.contains("at org.junit."),
-            "junit frames stripped; got:\n{}",
-            o
-        );
-        assert!(
-            !o.contains("at java.base/"),
-            "jdk frames stripped; got:\n{}",
-            o
-        );
+        assert_multi_failure_frames_folded(&o);
     }
 
     /// A capped (dropped) multi-failure class must drop **all** its per-test
@@ -4279,7 +4540,7 @@ mod tests {
                  \tat x.MultiFail.second(MultiFail.java:30)\n\
                  \n\
                  [INFO] BUILD FAILURE\n";
-        let o = filter_surefire_with_cap(i, 1, false);
+        let o = filter_surefire_with_cap(i, 1, false, &[]);
 
         assert!(o.contains("boomA"), "first class kept; got:\n{}", o);
         assert!(
@@ -4315,7 +4576,7 @@ mod tests {
                  [INFO] Results:\n\
                  [ERROR] Tests run: 2, Failures: 2, Errors: 0, Skipped: 0\n\
                  [INFO] BUILD FAILURE\n";
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(o.contains("boomSecond"), "second block kept; got:\n{}", o);
         assert!(
             o.contains("[INFO] Results:"),
@@ -4344,7 +4605,7 @@ mod tests {
                  org.opentest4j.AssertionFailedError: boomSecond\n\
                  \n\
                  [INFO] BUILD FAILURE\n";
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(o.contains("boomFirst"), "first block kept; got:\n{}", o);
         assert!(
             o.contains("boomSecond"),
@@ -4361,11 +4622,12 @@ mod tests {
     /// Byte-exact pin of the single-failure path: the re-arm machinery must
     /// not change output for single-failure fixtures (no extra blank lines,
     /// no reordering). Literal captured from `filter_surefire` at the commit
-    /// preceding the trail re-arm change.
+    /// preceding the trail re-arm change; fork (G3) adds the throw-site frame
+    /// and the two fold markers where framework frames used to vanish.
     #[test]
     fn surefire_single_failure_output_unchanged() {
         let i = include_str!("../../../tests/fixtures/mvn_test_fail_slice_raw.txt");
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         let expected = "[INFO] Scanning for projects...\n\
                         [INFO] ----------------------< commons-cli:commons-cli >-----------------------\n\
                         [INFO] Building Apache Commons CLI 1.11.1-SNAPSHOT\n\
@@ -4373,7 +4635,10 @@ mod tests {
                         [ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.033 s <<< FAILURE! -- in org.apache.commons.cli.RtkInducedFailTest\n\
                         [ERROR] org.apache.commons.cli.RtkInducedFailTest.rtkInducedFailure -- Time elapsed: 0.025 s <<< FAILURE!\n\
                         org.opentest4j.AssertionFailedError: expected: <expected> but was: <actual>\n\
+                        \tat org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)\n\
+                        \t… 5 frames omitted (junit)\n\
                         \tat org.apache.commons.cli.RtkInducedFailTest.rtkInducedFailure(RtkInducedFailTest.java:25)\n\
+                        \t… 3 frames omitted (jdk)\n\
                         \n\
                         [INFO] Results:\n\
                         [ERROR] Failures:\n\
@@ -4394,7 +4659,7 @@ mod tests {
     #[test]
     fn savings_mvn_test_multifail_slice() {
         let i = include_str!("../../../tests/fixtures/mvn_test_multifail_slice_raw.txt");
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         let savings = 100.0 - (count_tokens(&o) as f64 / count_tokens(i) as f64 * 100.0);
         assert!(
             savings >= 30.0,
@@ -4410,7 +4675,7 @@ mod tests {
     #[test]
     fn surefire_drops_help_boilerplate_in_nonquiet_mode() {
         let i = include_str!("../../../tests/fixtures/mvn_test_multifail_slice_raw.txt");
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(
             o.contains("[ERROR] Failed to execute goal"),
             "goal terminator kept; got:\n{}",
@@ -4459,7 +4724,7 @@ mod tests {
     #[test]
     fn surefire_keeps_compile_continuation_on_test_phase() {
         let i = include_str!("../../../tests/fixtures/mvn_test_compile_fail_slice_raw.txt");
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(
             o.contains("cannot find symbol"),
             "ERROR line preserved; got:\n{}",
@@ -4485,7 +4750,7 @@ mod tests {
     #[test]
     fn package_still_keeps_compile_error_continuation_after_refactor() {
         let i = include_str!("../../../tests/fixtures/mvn_compile_error_slice_raw.txt");
-        let o = filter_package(i, false);
+        let o = filter_package(i, false, &[]);
         assert!(
             o.contains("cannot find symbol"),
             "ERROR line preserved; got:\n{}",
@@ -4543,7 +4808,7 @@ mod tests {
     #[test]
     fn surefire_keeps_module_banner() {
         let i = "[INFO] Scanning for projects...\n[INFO] -----< com.example:myapp >-----\n[INFO] BUILD SUCCESS\n";
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(o.contains("-----< com.example:myapp >-----"));
     }
 
@@ -4555,7 +4820,7 @@ mod tests {
     #[test]
     fn surefire_preserves_real_durations() {
         let i = "[INFO] -----< x >-----\n[INFO] Running x.Foo\n[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 2.341 s <<< FAILURE! - in x.Foo\n[INFO] BUILD FAILURE\n[INFO] Total time:  4.567 s\n";
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(
             o.contains("2.341 s"),
             "raw close-line duration preserved; got:\n{}",
@@ -4576,7 +4841,7 @@ mod tests {
     #[test]
     fn footer_guard_french_passthrough() {
         let i = include_str!("../../../tests/fixtures/mvn_locale_fr_raw.txt");
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         assert!(
             o.contains("BUILD ÉCHEC"),
             "footer-guard must pass through non-English output; got:\n{}",
@@ -4593,7 +4858,7 @@ mod tests {
     #[test]
     fn footer_guard_no_pom_passthrough() {
         let i = include_str!("../../../tests/fixtures/mvn_no_pom_raw.txt");
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         // No BUILD footer → passthrough; user sees the `[ERROR] no POM` line.
         assert!(
             o.contains("there is no POM"),
@@ -4615,9 +4880,9 @@ mod tests {
     fn surefire_handles_crlf_line_endings() {
         let i_lf = include_str!("../../../tests/fixtures/mvn_test_pass_slice_raw.txt")
             .replace("\r\n", "\n");
-        let o_lf = filter_surefire(&i_lf, false);
+        let o_lf = filter_surefire(&i_lf, false, &[]);
         let i_crlf = i_lf.replace('\n', "\r\n");
-        let o_crlf = filter_surefire(&i_crlf, false);
+        let o_crlf = filter_surefire(&i_crlf, false, &[]);
         assert_eq!(
             o_lf,
             o_crlf.replace("\r\n", "\n"),
@@ -4629,9 +4894,9 @@ mod tests {
     fn package_handles_crlf_line_endings() {
         let i_lf =
             include_str!("../../../tests/fixtures/mvn_install_slice_raw.txt").replace("\r\n", "\n");
-        let o_lf = filter_package(&i_lf, false);
+        let o_lf = filter_package(&i_lf, false, &[]);
         let i_crlf = i_lf.replace('\n', "\r\n");
-        let o_crlf = filter_package(&i_crlf, false);
+        let o_crlf = filter_package(&i_crlf, false, &[]);
         assert_eq!(
             o_lf,
             o_crlf.replace("\r\n", "\n"),
@@ -4677,7 +4942,7 @@ mod tests {
         }
         i.push_str("[INFO] BUILD FAILURE\n");
 
-        let o = filter_surefire_with_cap(&i, 3, false);
+        let o = filter_surefire_with_cap(&i, 3, false, &[]);
 
         // First 3 blocks emitted with their close lines.
         for n in 1..=3 {
@@ -4733,7 +4998,7 @@ mod tests {
             ));
         }
         i.push_str("[INFO] BUILD FAILURE\n");
-        let o = filter_surefire_with_cap(&i, 0, false);
+        let o = filter_surefire_with_cap(&i, 0, false, &[]);
         for n in 1..=5 {
             assert!(
                 !o.contains(&format!("Running x.Fail{}", n)),
@@ -4771,7 +5036,7 @@ mod tests {
              [ERROR] Tests run: 100, Failures: 5, Errors: 0, Skipped: 0\n\
              [INFO] BUILD FAILURE\n",
         );
-        let o = filter_surefire_with_cap(&i, 3, false);
+        let o = filter_surefire_with_cap(&i, 3, false, &[]);
 
         // First 3 entries kept.
         for n in 1..=3 {
@@ -4815,7 +5080,7 @@ mod tests {
     #[test]
     fn reactor_summary_kept_on_multi_module_pass() {
         let i = include_str!("../../../tests/fixtures/mvn_reactor_pass_slice_raw.txt");
-        let o = filter_package(i, false);
+        let o = filter_package(i, false, &[]);
         assert!(
             o.contains("Reactor Summary for multi-module-skeleton"),
             "reactor summary header preserved; got:\n{}",
@@ -4841,7 +5106,7 @@ mod tests {
     #[test]
     fn reactor_summary_kept_on_multi_module_fail() {
         let i = include_str!("../../../tests/fixtures/mvn_reactor_fail_slice_raw.txt");
-        let o = filter_package(i, false);
+        let o = filter_package(i, false, &[]);
         assert!(
             o.contains("Reactor Summary for multi-module-skeleton"),
             "reactor summary header preserved; got:\n{}",
@@ -4934,7 +5199,7 @@ mod tests {
     #[test]
     fn filter_package_install_compact() {
         let i = include_str!("../../../tests/fixtures/mvn_install_slice_raw.txt");
-        let o = filter_package(i, false);
+        let o = filter_package(i, false, &[]);
         let savings = 100.0 - (count_tokens(&o) as f64 / count_tokens(i) as f64 * 100.0);
         assert!(
             savings >= 50.0,
@@ -4946,7 +5211,7 @@ mod tests {
     #[test]
     fn package_keeps_install_lines() {
         let i = include_str!("../../../tests/fixtures/mvn_install_slice_raw.txt");
-        let o = filter_package(i, false);
+        let o = filter_package(i, false, &[]);
         assert!(
             o.contains("Installing"),
             "install line preserved; got:\n{}",
@@ -4972,7 +5237,7 @@ mod tests {
         let pf = gunzip(include_bytes!(
             "../../../tests/fixtures/mvn_test_pass_full_raw.txt.gz"
         ));
-        let pf_out = filter_surefire(&pf, false);
+        let pf_out = filter_surefire(&pf, false, &[]);
         let pf_in_tok = count_tokens(&pf);
         let pf_out_tok = count_tokens(&pf_out);
         let pf_s = 100.0 - (pf_out_tok as f64 / pf_in_tok as f64 * 100.0);
@@ -4984,7 +5249,7 @@ mod tests {
         let inst = gunzip(include_bytes!(
             "../../../tests/fixtures/mvn_install_full_raw.txt.gz"
         ));
-        let inst_out = filter_package(&inst, false);
+        let inst_out = filter_package(&inst, false, &[]);
         let inst_in_tok = count_tokens(&inst);
         let inst_out_tok = count_tokens(&inst_out);
         let inst_s = 100.0 - (inst_out_tok as f64 / inst_in_tok as f64 * 100.0);
@@ -4998,7 +5263,7 @@ mod tests {
     fn savings_mvn_test_pass_full() {
         let bytes = include_bytes!("../../../tests/fixtures/mvn_test_pass_full_raw.txt.gz");
         let i = gunzip(bytes);
-        let o = filter_surefire(&i, false);
+        let o = filter_surefire(&i, false, &[]);
         let savings = 100.0 - (count_tokens(&o) as f64 / count_tokens(&i) as f64 * 100.0);
         assert!(
             savings >= 90.0,
@@ -5013,7 +5278,7 @@ mod tests {
     fn savings_mvn_install_full() {
         let bytes = include_bytes!("../../../tests/fixtures/mvn_install_full_raw.txt.gz");
         let i = gunzip(bytes);
-        let o = filter_package(&i, false);
+        let o = filter_package(&i, false, &[]);
         let savings = 100.0 - (count_tokens(&o) as f64 / count_tokens(&i) as f64 * 100.0);
         assert!(
             savings >= 85.0,
@@ -5055,8 +5320,8 @@ mod tests {
     /// Green `mvn -q test` emits zero bytes; filter must return empty.
     #[test]
     fn quiet_green_run_is_empty() {
-        assert_eq!(filter_quiet("", false), "");
-        assert_eq!(filter_quiet("   \n\n  \n", false), "");
+        assert_eq!(filter_quiet("", false, &[]), "");
+        assert_eq!(filter_quiet("   \n\n  \n", false, &[]), "");
     }
 
     /// Failure under `-q`: keep close-line, exception, user frame, summary,
@@ -5064,7 +5329,7 @@ mod tests {
     #[test]
     fn quiet_fail_strips_framework_and_boilerplate() {
         let i = include_str!("../../../tests/fixtures/mvn_quiet_fail_raw.txt");
-        let o = filter_quiet(i, false);
+        let o = filter_quiet(i, false, &[]);
 
         // Kept: failure signal.
         assert!(
@@ -5098,17 +5363,20 @@ mod tests {
             o
         );
 
-        // Dropped: framework frames.
-        assert!(
-            !o.contains("at org.junit."),
-            "junit frame stripped; got:\n{}",
+        // Folded (fork, G3): framework frames, except the throw site.
+        assert_eq!(
+            o.matches("at org.junit.").count(),
+            1,
+            "only the throw-site junit frame survives; got:\n{}",
             o
         );
+        assert!(o.contains("\t… 4 frames omitted (junit)\n"), "got:\n{}", o);
         assert!(
             !o.contains("at java.base/"),
-            "java.base frame stripped; got:\n{}",
+            "java.base frames folded; got:\n{}",
             o
         );
+        assert!(o.contains("\t… 3 frames omitted (jdk)\n"), "got:\n{}", o);
 
         // Dropped: help boilerplate.
         assert!(
@@ -5128,15 +5396,18 @@ mod tests {
         );
     }
 
-    /// Savings target on the real `mvn -q test` fail fixture.
+    /// Savings target on the real `mvn -q test` fail fixture. Fork (G3): the
+    /// throw site and two fold markers now stand where framework frames
+    /// vanished silently, so the 174-token fixture measures 44.3% (was ≥50%);
+    /// still above the repo-wide 20% floor.
     #[test]
     fn savings_mvn_quiet_fail() {
         let i = include_str!("../../../tests/fixtures/mvn_quiet_fail_raw.txt");
-        let o = filter_quiet(i, false);
+        let o = filter_quiet(i, false, &[]);
         let savings = 100.0 - (count_tokens(&o) as f64 / count_tokens(i) as f64 * 100.0);
         assert!(
-            savings >= 50.0,
-            "mvn -q fail ≥50% savings, got {:.1}% (raw={} tok, filtered={} tok)",
+            savings >= 40.0,
+            "mvn -q fail ≥40% savings, got {:.1}% (raw={} tok, filtered={} tok)",
             savings,
             count_tokens(i),
             count_tokens(&o)
@@ -5149,7 +5420,7 @@ mod tests {
     #[test]
     fn quiet_unknown_error_line_kept_as_safety_net() {
         let i = "[ERROR] Some unexpected error output we don't classify\n";
-        let o = filter_quiet(i, false);
+        let o = filter_quiet(i, false, &[]);
         assert!(
             o.contains("Some unexpected error output"),
             "unclassified ERROR line preserved; got:\n{}",
@@ -5234,7 +5505,7 @@ mod tests {
                   \tat com.example.rtk.MyTest.testFoo(MyTest.java:10)\n\
                   \n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_surefire(i, false);
+        let o = filter_surefire(i, false, &[]);
         let pipeline = o
             .find("Running the widget pipeline")
             .expect("app-log Running-shaped line kept");
@@ -5268,7 +5539,7 @@ mod tests {
             ));
         }
         i.push_str("[INFO] BUILD SUCCESS\n");
-        let o = filter_surefire(&i, false);
+        let o = filter_surefire(&i, false, &[]);
         assert!(
             !o.contains("Building segment"),
             "timestamp-tagged app log lines are dropped, exactly like base \
@@ -5321,7 +5592,7 @@ mod tests {
                   [child-b] [ERROR]   BIT.only:5 b1 boom\n\
                   [child-b] [ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0\n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_package_with_cap(i, 2, true);
+        let o = filter_package_with_cap(i, 2, true, &[]);
         assert!(
             o.contains("AMultiFailTest.one:10 a1 boom")
                 && o.contains("AMultiFailTest.two:20 a2 boom"),
@@ -5389,7 +5660,7 @@ mod tests {
                   [child-b] [ERROR]   BIT.only:5 b1 boom\n\
                   [child-b] [ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0\n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_package_with_cap(i, 2, true);
+        let o = filter_package_with_cap(i, 2, true, &[]);
         assert!(
             o.contains("AMultiFailTest.one:10 a1 boom")
                 && o.contains("AMultiFailTest.two:20 a2 boom"),
@@ -5423,7 +5694,7 @@ mod tests {
                   \tat com.example.rtk.MyTest.testFoo(MyTest.java:10)\n\
                   \n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         assert!(
             o.contains("app started with config=/etc/foo.yml"),
             "app log line kept in the committed block; got:\n{o}"
@@ -5450,7 +5721,7 @@ mod tests {
                   \tat com.example.rtk.FailTest.bar(FailTest.java:5)\n\
                   \n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         assert!(
             o.contains("[child-a] [ERROR] Tests run: 1, Failures: 1"),
             "failing module's close kept; got:\n{o}"
@@ -5551,7 +5822,7 @@ mod tests {
                   \tat java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke0(Native Method)\n\
                   \n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         assert!(
             o.contains("at com.example.rtk.RealTest.foo(RealTest.java:5)"),
             "the single user frame survives; got:\n{o}"
@@ -5588,7 +5859,7 @@ mod tests {
                   \tat com.example.rtk.SlowTest.foo(SlowTest.java:5)\n\
                   [child-a] [INFO] \n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         let running = o
             .find("Running com.example.rtk.SlowTest")
             .expect("Running kept");
@@ -5629,14 +5900,16 @@ mod tests {
                   [child-a] [INFO] Running com.example.rtk.NextTest\n\
                   [child-a] [INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.01 s -- in com.example.rtk.NextTest\n\
                   [INFO] BUILD FAILURE\n";
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         assert!(
             o.contains("at com.example.rtk.SlowTest.foo(SlowTest.java:5)"),
             "user frame survives; got:\n{o}"
         );
+        // Fork (G3): a lone framework frame stays verbatim — a fold marker
+        // would be no shorter — and is flushed before the terminator.
         assert!(
-            !o.contains("org.junit.jupiter"),
-            "framework frame stripped; got:\n{o}"
+            o.contains("\tat org.junit.jupiter.api.Assertions.fail(Assertions.java:1)\n"),
+            "lone framework frame kept in place; got:\n{o}"
         );
         assert!(
             !o.contains("[child-a] [INFO]\n[child-a] [INFO] Running"),
@@ -5658,7 +5931,7 @@ mod tests {
                   [Server] [ERROR] connection refused\n\
                   [child-a] [INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.05 s -- in com.example.rtk.SlowTest\n\
                   [INFO] BUILD SUCCESS\n";
-        let o = filter_surefire(i, true);
+        let o = filter_surefire(i, true, &[]);
         assert!(
             !o.contains("[Server]") && !o.contains("connection refused"),
             "app-log line inside a green-closed block must be discarded with the rest \
@@ -5700,7 +5973,7 @@ mod tests {
         );
         i.push_str("[INFO] BUILD FAILURE\n");
 
-        let mut lanes = Lanes::new();
+        let mut lanes = Lanes::new(fold_options(&[]), true);
         let mut classes = FailingClassCap::new(MAX_MVN_FAILING_CLASSES);
         let mut summary = FailuresSummaryCap::new(MAX_MVN_FAILING_CLASSES, true);
         let mut out = String::new();
@@ -5713,13 +5986,401 @@ mod tests {
             lanes.lanes.len()
         );
 
-        let o = filter_surefire(&i, true);
+        let o = filter_surefire(&i, true, &[]);
         assert!(!o.is_empty(), "capped run still produces output");
         assert!(
             o.contains("Running com.example.rtk.OverflowTest")
                 && o.contains("<<< FAILURE! -- in com.example.rtk.OverflowTest"),
             "an overflow (past-cap) module's own failing diagnostics must survive \
              (preserved verbatim), not be lost to a misrouted guess; got:\n{o}"
+        );
+    }
+
+    // ── jvm_lab fixtures (WP-1A) ─────────────────────────────────────────────
+
+    const LAB: &str = "com.example.lab";
+
+    fn lab() -> Vec<String> {
+        vec![LAB.to_string()]
+    }
+
+    fn lab_fixture(name: &str) -> String {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jvm_lab");
+        let path = dir.join(name);
+        if name.ends_with(".gz") {
+            gunzip(&std::fs::read(&path).expect("fixture"))
+        } else {
+            std::fs::read_to_string(&path).expect("fixture")
+        }
+    }
+
+    /// The jvm_lab Maven test fixtures with the 1-based, inclusive line ranges
+    /// that the forked test JVM wrote to **stderr**. They were captured with
+    /// `2>&1`, so those lines sit in the middle of Surefire's blocks; the runner
+    /// hands the filter stdout then stderr (G13). The ranges come from a separate
+    /// stdout/stderr capture of the same scenarios: the CONDITIONS EVALUATION
+    /// REPORT (956 lines) and the JVM's dynamic-agent warnings (6 lines) — every
+    /// other line is stdout.
+    const MVN_TEST_FIXTURES: &[(&str, &[(usize, usize)])] = &[
+        ("mvn_test_pass_raw.txt", &[(45, 50)]),
+        ("mvn_test_single_fail_raw.txt", &[]),
+        ("mvn_test_multi_fail_raw.txt", &[]),
+        ("mvn_test_deep_cause_raw.txt", &[]),
+        (
+            "mvn_test_springboot_fail_raw.txt",
+            &[(42, 997), (1358, 1363)],
+        ),
+        ("mvn_test_startup_fail_raw.txt", &[(42, 997)]),
+        (
+            "mvn_test_all_raw.txt.gz",
+            &[(66, 1021), (1382, 1387), (1499, 2454)],
+        ),
+    ];
+
+    /// Rebuild what the runner gives the filter: stdout lines in order, then the
+    /// stderr lines in order.
+    fn runner_order(raw: &str, stderr: &[(usize, usize)]) -> String {
+        let in_stderr = |n: usize| stderr.iter().any(|&(a, b)| (a..=b).contains(&n));
+        let mut out: Vec<&str> = Vec::new();
+        let mut err: Vec<&str> = Vec::new();
+        for (i, line) in raw.lines().enumerate() {
+            if in_stderr(i + 1) {
+                err.push(line);
+            } else {
+                out.push(line);
+            }
+        }
+        out.extend(err);
+        out.join("\n") + "\n"
+    }
+
+    fn lab_runner_order(name: &str) -> String {
+        let (_, stderr) = MVN_TEST_FIXTURES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .expect("listed fixture");
+        runner_order(&lab_fixture(name), stderr)
+    }
+
+    fn savings(raw: &str, out: &str) -> f64 {
+        100.0 - count_tokens(out) as f64 / count_tokens(raw) as f64 * 100.0
+    }
+
+    /// Property test (proposal §6): every Maven test fixture — in runner order
+    /// and as captured (`2>&1`), user and conservative mode, `mvn` and `mvnd`,
+    /// through the test and the package filter — passes the invariant checker,
+    /// and saves ≥ 20% in runner order. Before the fork's folding, all five
+    /// failing fixtures broke `omission-marker` (framework frames vanished
+    /// without a marker) and the three Spring ones broke `whitelist` in runner
+    /// order (G13).
+    ///
+    /// No savings floor on the `2>&1` order: the runner never produces it, and
+    /// there the 956-line conditions report sits inside a failing Surefire
+    /// block, which is kept whole (G4 — the Spring log filter's job).
+    #[test]
+    fn lab_fixtures_pass_invariants_and_save_20_percent() {
+        use crate::cmds::jvm::invariants::assert_invariants;
+        for (name, stderr) in MVN_TEST_FIXTURES {
+            let interleaved = lab_fixture(name);
+            let runner = runner_order(&interleaved, stderr);
+            for raw in [runner.clone(), interleaved.clone()] {
+                for pkgs in [lab(), Vec::new()] {
+                    for daemon in [false, true] {
+                        for out in [
+                            filter_surefire(&raw, daemon, &pkgs),
+                            filter_package(&raw, daemon, &pkgs),
+                        ] {
+                            let result = std::panic::catch_unwind(|| assert_invariants(&raw, &out));
+                            assert!(
+                                result.is_ok(),
+                                "{name} (daemon {daemon}, user_packages {pkgs:?})"
+                            );
+                            let s = savings(&raw, &out);
+                            assert!(raw != runner || s >= 20.0, "{name}: {s:.1}% savings");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Golden (runner order, user mode): a five-level `Caused by:` chain keeps
+    /// every cause and every user frame; only the jdk tail of the top segment
+    /// folds.
+    #[test]
+    fn lab_deep_cause_golden() {
+        let raw = lab_runner_order("mvn_test_deep_cause_raw.txt");
+        let expected = "\
+[INFO] Scanning for projects...
+[INFO] --------------------------< com.example:lab >---------------------------
+[INFO] Building lab 0.0.1-SNAPSHOT
+[INFO] Running com.example.lab.fail.cause.DeepCauseTest
+[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 0.040 s <<< FAILURE! -- in com.example.lab.fail.cause.DeepCauseTest
+[ERROR] com.example.lab.fail.cause.DeepCauseTest.emptyPayloadIsRejectedGracefully -- Time elapsed: 0.024 s <<< ERROR!
+com.example.lab.order.OrderProcessingException: order #42 could not be placed
+\tat com.example.lab.order.OrderService.placeOrder(OrderService.java:18)
+\tat com.example.lab.fail.cause.DeepCauseTest.emptyPayloadIsRejectedGracefully(DeepCauseTest.java:17)
+\t… 3 frames omitted (jdk)
+Caused by: java.lang.IllegalStateException: persisting order 42 failed
+\tat com.example.lab.order.OrderService.persist(OrderService.java:27)
+\tat com.example.lab.order.OrderService.placeOrder(OrderService.java:15)
+\t... 4 more
+Caused by: java.io.UncheckedIOException: journal write failed
+\tat com.example.lab.order.OrderRepository.save(OrderRepository.java:19)
+\tat com.example.lab.order.OrderService.persist(OrderService.java:24)
+\t... 5 more
+Caused by: java.io.IOException: append to order journal failed
+\t... 7 more
+Caused by: com.example.lab.order.LabDataException: checksum mismatch for order 42: empty payload
+\tat com.example.lab.order.OrderJournal.append(OrderJournal.java:7)
+\tat com.example.lab.order.OrderRepository.save(OrderRepository.java:16)
+\t... 6 more
+
+[INFO] Results:
+[ERROR] Errors: 
+[ERROR]   DeepCauseTest.emptyPayloadIsRejectedGracefully:17 » OrderProcessing order #42 could not be placed
+[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0
+[ERROR] BUILD FAILURE
+[INFO] Total time:  1.818 s
+[INFO] Finished at: 2026-11-20T22:08:00+08:00
+[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.5.6:test (default-test) on project lab: 
+";
+        assert_eq!(filter_surefire(&raw, false, &lab()), expected);
+    }
+
+    /// Golden (runner order, user mode): JUnit 5 assertion — the throw site
+    /// inside JUnit stays, its callers fold, the user frame stays.
+    #[test]
+    fn lab_single_fail_golden() {
+        let raw = lab_runner_order("mvn_test_single_fail_raw.txt");
+        let expected = "\
+[INFO] Scanning for projects...
+[INFO] --------------------------< com.example:lab >---------------------------
+[INFO] Building lab 0.0.1-SNAPSHOT
+[INFO] Running com.example.lab.fail.single.PriceRoundingTest
+[ERROR] Tests run: 3, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.040 s <<< FAILURE! -- in com.example.lab.fail.single.PriceRoundingTest
+[ERROR] com.example.lab.fail.single.PriceRoundingTest.discountRoundsHalfUp -- Time elapsed: 0.022 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: discounted total should round half up ==> expected: <1050> but was: <950>
+\tat org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+\t… 4 frames omitted (junit)
+\tat com.example.lab.fail.single.PriceRoundingTest.discountRoundsHalfUp(PriceRoundingTest.java:20)
+\t… 3 frames omitted (jdk)
+
+[INFO] Results:
+[ERROR] Failures: 
+[ERROR]   PriceRoundingTest.discountRoundsHalfUp:20 discounted total should round half up ==> expected: <1050> but was: <950>
+[ERROR] Tests run: 3, Failures: 1, Errors: 0, Skipped: 0
+[ERROR] BUILD FAILURE
+[INFO] Total time:  1.760 s
+[INFO] Finished at: 2026-11-20T22:07:53+08:00
+[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.5.6:test (default-test) on project lab: There are test failures.
+";
+        assert_eq!(filter_surefire(&raw, false, &lab()), expected);
+    }
+
+    /// Golden (runner order, user mode): three failing classes, each keeping
+    /// its exception, user frames and a jdk fold marker.
+    #[test]
+    fn lab_multi_fail_golden() {
+        let raw = lab_runner_order("mvn_test_multi_fail_raw.txt");
+        let expected = "\
+[INFO] Scanning for projects...
+[INFO] --------------------------< com.example:lab >---------------------------
+[INFO] Building lab 0.0.1-SNAPSHOT
+[INFO] Running com.example.lab.fail.multi.InventoryTest
+[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.036 s <<< FAILURE! -- in com.example.lab.fail.multi.InventoryTest
+[ERROR] com.example.lab.fail.multi.InventoryTest.cannotReserveMoreThanAvailable -- Time elapsed: 0.020 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: reserving 5 of 1 available units must be rejected ==> expected: <false> but was: <true>
+\tat org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+\t… 4 frames omitted (junit)
+\tat com.example.lab.fail.multi.InventoryTest.cannotReserveMoreThanAvailable(InventoryTest.java:23)
+\t… 3 frames omitted (jdk)
+
+[INFO] Running com.example.lab.fail.multi.ShippingPlannerTest
+[ERROR] Tests run: 2, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 0.005 s <<< FAILURE! -- in com.example.lab.fail.multi.ShippingPlannerTest
+[ERROR] com.example.lab.fail.multi.ShippingPlannerTest.korea -- Time elapsed: 0.002 s <<< ERROR!
+java.lang.IllegalStateException: no carrier configured for region KR
+\tat com.example.lab.shipping.ShippingPlanner.daysFor(ShippingPlanner.java:9)
+\tat com.example.lab.fail.multi.ShippingPlannerTest.korea(ShippingPlannerTest.java:19)
+\t… 3 frames omitted (jdk)
+
+[INFO] Running com.example.lab.fail.multi.SkuParserTest
+[ERROR] Tests run: 2, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 0.006 s <<< FAILURE! -- in com.example.lab.fail.multi.SkuParserTest
+[ERROR] com.example.lab.fail.multi.SkuParserTest.unknownAlias -- Time elapsed: 0.001 s <<< ERROR!
+java.lang.NullPointerException: Cannot invoke \"String.toUpperCase()\" because \"resolved\" is null
+\tat com.example.lab.parsing.SkuParser.normalize(SkuParser.java:15)
+\tat com.example.lab.fail.multi.SkuParserTest.unknownAlias(SkuParserTest.java:20)
+\t… 3 frames omitted (jdk)
+
+[INFO] Results:
+[ERROR] Failures: 
+[ERROR]   InventoryTest.cannotReserveMoreThanAvailable:23 reserving 5 of 1 available units must be rejected ==> expected: <false> but was: <true>
+[ERROR] Errors: 
+[ERROR]   ShippingPlannerTest.korea:19 » IllegalState no carrier configured for region KR
+[ERROR]   SkuParserTest.unknownAlias:20 » NullPointer Cannot invoke \"String.toUpperCase()\" because \"resolved\" is null
+[ERROR] Tests run: 6, Failures: 1, Errors: 2, Skipped: 0
+[ERROR] BUILD FAILURE
+[INFO] Total time:  1.686 s
+[INFO] Finished at: 2026-11-20T22:07:56+08:00
+[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.5.6:test (default-test) on project lab: There are test failures.
+";
+        assert_eq!(filter_surefire(&raw, false, &lab()), expected);
+    }
+
+    /// G3 on the Spring fixtures: the logger's, TestContextManager's and
+    /// Surefire's copies of the chain each keep every `Caused by:` down to the
+    /// user's `LabConfigException`, while the Spring/Tomcat frames that made up
+    /// most of the old output fold.
+    #[test]
+    fn lab_springboot_fail_folds_spring_frames_keeps_chain() {
+        let raw = lab_runner_order("mvn_test_springboot_fail_raw.txt");
+        let out = filter_surefire(&raw, false, &lab());
+        assert_eq!(
+            out.matches("Caused by: com.example.lab.broken.LabConfigException")
+                .count(),
+            3,
+            "{out}"
+        );
+        assert!(out.contains("at com.example.lab.broken.PaymentGatewayConfig.loadApiKey("));
+        assert!(out.contains("\t… 106 frames omitted (spring, junit, jdk, other)\n"));
+        let spring_frames = out
+            .lines()
+            .filter(|l| l.trim_start().starts_with("at org.springframework."))
+            .count();
+        // Upstream kept 123 Spring/Tomcat frames here (WP-1B). Now: one throw
+        // site per segment that starts in Spring.
+        assert!(spring_frames <= 12, "{spring_frames} Spring frames:\n{out}");
+    }
+
+    /// G13: the runner puts the forked JVM's stderr (Spring's CONDITIONS
+    /// EVALUATION REPORT) after `BUILD FAILURE`. Upstream dropped it without a
+    /// trace; now its whitelist lines stay in place and every other run of
+    /// lines becomes a counted marker.
+    #[test]
+    fn lab_stderr_after_footer_is_never_silently_dropped() {
+        let raw = lab_runner_order("mvn_test_startup_fail_raw.txt");
+        let out = filter_surefire(&raw, false, &lab());
+        let tail: Vec<&str> = out
+            .lines()
+            .skip_while(|l| !l.starts_with("[ERROR] Failed to execute goal"))
+            .skip(1)
+            .collect();
+        assert_eq!(
+            tail,
+            [
+                "… 480 lines omitted",
+                "   PersistenceExceptionTranslationAutoConfiguration:",
+                "… 1 line omitted",
+                "         - @ConditionalOnClass did not find required class \
+                 'org.springframework.dao.annotation.PersistenceExceptionTranslationPostProcessor' \
+                 (OnClassCondition)",
+                "… 212 lines omitted",
+            ]
+        );
+        // A successful run's stderr (JVM agent warnings) gets the same marker.
+        let pass = filter_surefire(&lab_runner_order("mvn_test_pass_raw.txt"), false, &lab());
+        assert!(
+            pass.ends_with("[INFO] Finished at: 2026-11-20T22:07:50+08:00\n… 6 lines omitted\n")
+        );
+    }
+
+    /// G13 tail rules on an inline case: Maven's own `[LEVEL]` lines after the
+    /// footer keep upstream's handling, an exception in stderr is kept with its
+    /// stack folded, and plain chatter becomes markers at its position.
+    #[test]
+    fn stderr_tail_keeps_exceptions_and_marks_the_rest() {
+        let i = "[INFO] Scanning for projects...\n\
+                 [INFO] BUILD SUCCESS\n\
+                 [INFO] ------------------------------------------------------------------------\n\
+                 [INFO] Total time:  1.0 s\n\
+                 some JVM chatter\n\
+                 more chatter\n\
+                 \n\
+                 Exception in thread \"Thread-3\" java.lang.IllegalStateException: shutdown hook failed\n\
+                 \tat com.example.lab.Hooks.run(Hooks.java:9)\n\
+                 \tat java.base/java.lang.Thread.run(Thread.java:1583)\n\
+                 \tat java.base/java.lang.Thread.runWith(Thread.java:1596)\n\
+                 trailing chatter\n";
+        let expected = "[INFO] Scanning for projects...\n\
+                        [INFO] BUILD SUCCESS\n\
+                        [INFO] Total time:  1.0 s\n\
+                        … 2 lines omitted\n\
+                        Exception in thread \"Thread-3\" java.lang.IllegalStateException: shutdown hook failed\n\
+                        \tat com.example.lab.Hooks.run(Hooks.java:9)\n\
+                        \t… 2 frames omitted (jdk)\n\
+                        … 1 line omitted\n";
+        for filter in [filter_surefire, filter_package] {
+            assert_eq!(filter(i, false, &lab()), expected);
+        }
+        assert_eq!(filter_compile(i, false), expected);
+    }
+
+    /// The same non-Maven lines *before* the footer keep upstream's handling
+    /// (dropped by the keep-list): the tail only starts after the footer.
+    #[test]
+    fn stderr_tail_does_not_touch_lines_before_the_footer() {
+        let i = "[INFO] Scanning for projects...\n\
+                 some chatter\n\
+                 [INFO] BUILD SUCCESS\n";
+        assert_eq!(
+            filter_surefire(i, false, &[]),
+            "[INFO] Scanning for projects...\n[INFO] BUILD SUCCESS\n"
+        );
+    }
+
+    /// Plan §5.1: mvnd's `[module] ` prefix is cut before folding and put back
+    /// on everything the folder releases, the marker included.
+    #[test]
+    fn mvnd_prefixed_frames_fold_and_keep_their_prefix() {
+        let plain = "[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.1 s <<< FAILURE! -- in com.example.a.T\n\
+                     [ERROR] com.example.a.T.x -- Time elapsed: 0.02 s <<< FAILURE!\n\
+                     org.opentest4j.AssertionFailedError: boom\n\
+                     \tat org.junit.jupiter.api.AssertionUtils.fail(AssertionUtils.java:38)\n\
+                     \tat org.junit.jupiter.api.AssertionUtils.fail(AssertionUtils.java:44)\n\
+                     \tat org.junit.jupiter.api.Assertions.fail(Assertions.java:138)\n\
+                     \tat com.example.a.T.x(T.java:42)\n\
+                     \n";
+        let tagged: String = plain.lines().map(|l| format!("[child-a] {l}\n")).collect();
+        let o = filter_quiet(&tagged, true, &s(["com.example.a"]));
+        assert!(
+            o.contains(
+                "[child-a] \tat org.junit.jupiter.api.AssertionUtils.fail(AssertionUtils.java:38)\n\
+                 [child-a] \t… 2 frames omitted (junit)\n\
+                 [child-a] \tat com.example.a.T.x(T.java:42)\n"
+            ),
+            "got:\n{o}"
+        );
+        // Plain `mvn` never strips: the same tagged lines are not frames there.
+        let o = filter_quiet(&tagged, false, &s(["com.example.a"]));
+        assert!(!o.contains("frames omitted"), "got:\n{o}");
+    }
+
+    /// User packages decide what folds: a third-party frame the folder does
+    /// not know folds when the project's packages are known, and is kept in
+    /// conservative mode (it might be the user's code).
+    #[test]
+    fn user_packages_decide_what_folds() {
+        let i = "[INFO] Running x.FooTest\n\
+                 [ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 0.1 s <<< FAILURE! -- in x.FooTest\n\
+                 [ERROR] x.FooTest.bar -- Time elapsed: 0.02 s <<< ERROR!\n\
+                 java.lang.IllegalStateException: boom\n\
+                 \tat com.vendor.lib.Client.call(Client.java:1)\n\
+                 \tat com.vendor.lib.Client.retry(Client.java:2)\n\
+                 \tat com.vendor.lib.Client.send(Client.java:3)\n\
+                 \tat x.FooTest.bar(FooTest.java:7)\n\
+                 \n\
+                 [INFO] BUILD FAILURE\n";
+        let user = filter_surefire(i, false, &s(["x"]));
+        assert!(
+            user.contains("\t… 2 frames omitted (other)\n"),
+            "got:\n{user}"
+        );
+        assert!(user.contains("\tat x.FooTest.bar(FooTest.java:7)\n"));
+        let conservative = filter_surefire(i, false, &[]);
+        assert!(conservative.contains("\tat com.vendor.lib.Client.send(Client.java:3)\n"));
+        assert!(
+            !conservative.contains("frames omitted"),
+            "got:\n{conservative}"
         );
     }
 }
