@@ -67,21 +67,28 @@ pub fn tee_and_hint(raw: &str, command_slug: &str, exit_code: i32) -> Option<Str
 }
 
 /// rtk-java-filters fork (WP-2C, decision D7): what an opted-in command prints when the
-/// output it shortened could not be stored, so the agent knows there is nothing to recall.
+/// output it shortened was not stored -- the store could not be written, or the user turned
+/// recovery off -- so the agent knows there is nothing to recall.
 pub const RECALL_UNAVAILABLE: &str = "[full output not saved: recall store unavailable]";
 
 /// rtk-java-filters fork (WP-2C): store `raw` for a run whose output a filter shortened,
 /// whatever its exit code, and return the line pointing at it (decisions D5–D7):
 /// `[full output: rtk recall <hash> (N lines)]`, or `[full output: <path> (N lines)]` in tee
-/// mode, or [`RECALL_UNAVAILABLE`] when the store cannot be written.
+/// mode, or [`RECALL_UNAVAILABLE`] when nothing was stored.
 ///
 /// Unlike [`tee_and_hint`] there is no size floor: the caller weighs the hint against the
-/// raw output itself. `None` when there is nothing to store, or when the user turned
-/// recovery off (`mode = "disabled"`, `RTK_RECALL=0`): that is a choice, not a failure,
-/// and a disabled store never costs tokens.
+/// raw output itself. `None` only when `raw` is empty, i.e. there is nothing to store.
+///
+/// Recovery turned off by the user (`mode = "disabled"`, `RTK_RECALL=0`, `RTK_TEE=0`) still
+/// gets [`RECALL_UNAVAILABLE`]. This departs from upstream's "a disabled store never costs
+/// tokens" on purpose: an opted-in command has shortened its output, and the agent must not
+/// mistake the summary for the whole of it (proposal §5.6) -- the one line is the price.
 pub fn always_recall_hint(raw: &str, command_slug: &str, exit_code: i32) -> Option<String> {
-    if raw.is_empty() || retriever::recovery_disabled_by_env() {
+    if raw.is_empty() {
         return None;
+    }
+    if retriever::recovery_disabled_by_env() {
+        return Some(RECALL_UNAVAILABLE.to_string());
     }
     match Config::load() {
         Ok(config) => always_recall_hint_with(
@@ -107,7 +114,7 @@ fn always_recall_hint_with(
         return None;
     }
     let hint = match mode {
-        RecoveryMode::Disabled => return None,
+        RecoveryMode::Disabled => RECALL_UNAVAILABLE.to_string(),
         RecoveryMode::Sqlite => {
             match retriever::store(cfg, raw.as_bytes(), command_slug, Some(exit_code), 1) {
                 // Nothing was shown from the stored copy, so every stored line is recallable.
@@ -546,19 +553,23 @@ mod tests {
         assert_eq!(written, 1);
     }
 
-    /// Turning recovery off is the user's choice: no store, no line, not even D7's.
+    /// Recovery turned off by the user: nothing is stored, but the shortened output still
+    /// says so (D7), unlike upstream's silent disabled mode.
     #[test]
-    fn test_always_recall_disabled_emits_nothing() {
+    fn test_always_recall_disabled_still_says_nothing_was_saved() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = sqlite_cfg(dir.path());
-        assert!(
+        assert_eq!(
             always_recall_hint_with(RecoveryMode::Disabled, &cfg, JAVA_RAW, "mvn_test", 0)
-                .is_none()
+                .as_deref(),
+            Some(RECALL_UNAVAILABLE)
         );
-        let by_env = user_env::with_vars(&[("RTK_RECALL", Some("0"))], || {
-            always_recall_hint(JAVA_RAW, "mvn_test", 0)
-        });
-        assert!(by_env.is_none());
+        for var in ["RTK_RECALL", "RTK_TEE"] {
+            let by_env = user_env::with_vars(&[(var, Some("0"))], || {
+                always_recall_hint(JAVA_RAW, "mvn_test", 0)
+            });
+            assert_eq!(by_env.as_deref(), Some(RECALL_UNAVAILABLE), "{var}=0");
+        }
         assert!(!dir.path().join("recall.db").exists());
     }
 

@@ -196,9 +196,10 @@ mod always_recall_tests {
         );
     }
 
-    /// Recovery turned off by the user: the summary alone.
+    /// A hint source with no line to offer (`always_recall_hint` on empty output): the
+    /// summary alone, with no stray blank line.
     #[test]
-    fn a_disabled_store_adds_nothing() {
+    fn no_hint_line_adds_nothing() {
         let out = recall_output("BUILD SUCCESS", &bulky_raw(), || None);
         assert_eq!(out, "BUILD SUCCESS\n");
     }
@@ -404,8 +405,8 @@ impl<'a> RunOptions<'a> {
     /// default. Spec (plan §5.4, decisions D5–D7):
     /// - output was shortened → save the raw output and append
     ///   `[full output: rtk recall <hash> (N lines)]`; raw passed through unchanged → no hint;
-    /// - recall store unavailable → `[full output not saved: recall store unavailable]`;
-    /// - recovery turned off by the user (`mode = "disabled"`, `RTK_RECALL=0`) → no line.
+    /// - recall store unavailable, or recovery turned off by the user (`mode = "disabled"`,
+    ///   `RTK_RECALL=0`) → `[full output not saved: recall store unavailable]`.
     ///
     /// In tee mode the hint names the file: `[full output: <path> (N lines)]`. Takes effect
     /// only together with a tee label ([`RunOptions::with_tee`]).
