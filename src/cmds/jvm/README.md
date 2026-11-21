@@ -45,3 +45,17 @@ Token-savings tests run inline as part of `cargo test --all`. The `mvn` fixtures
 ## Gradle (`gradlew_cmd.rs`)
 
 See module docs and the gradle PR (`feat/gradlew-android-support`) for rationale. Streaming filter chosen because Gradle output is task-line-based, not block-based — unlike Maven Surefire.
+
+## Shared Java components (fork-only)
+
+Added by the `java-filters` fork; not in upstream. Not yet wired into `mvn_cmd.rs` / `gradlew_cmd.rs` — until then each file carries `#![allow(dead_code)]`, removed by the change that connects it.
+
+### Stack-trace folding (`stack_trace.rs`)
+
+`StackTraceFolder` (streaming, `feed_line` / `finish`) and `fold_all` (whole text) fold Java exception stack traces. The caller strips line prefixes (`[ERROR] `, `mvnd`'s `[module] `, log timestamps) before feeding and re-adds them; the folder only sees plain stack-trace text.
+
+- **Segments, not headers** — a run of consecutive `at …` lines is one segment. Every other line (exception header, `Caused by:`, `Suppressed:`, `... N more`, logback's `... N common frames omitted`, ordinary output) passes through verbatim and in order.
+- **Kept** — the first frame of each segment (throw site) and every frame in `FoldOptions::user_packages`. With no user packages (conservative mode), only frames matching the known-prefix table fold; unknown frames are kept.
+- **Folded** — runs of ≥ 2 foldable frames become `{indent}… {n} frames omitted ({groups})`, groups from the fixed table in this order: `spring`, `tomcat`, `hibernate`, `junit`, `jdk`, `cglib`, `other`. A single foldable frame stays verbatim (a marker would not be shorter).
+- **Segment cap** — `max_frames_per_segment` counts visible lines after folding; over the cap, head and tail are kept and the middle becomes one marker (`0` = no cap). The bottom cause is exempt: a segment is "bottom" unless the next non-blank, non-`... N more` line is `Caused by:`, so Gradle's blank line before `Caused by:` is looked past.
+- **Formats** — loader/module prefixes (`java.base/`, Gradle's `app//`) are stripped before package matching; tab and space indentation may mix; CRLF input keeps its `\r` on verbatim lines and markers inherit it (the `jvm_lab` fixtures are byte-exact CRLF captures).
