@@ -83,6 +83,139 @@ pub fn print_with_hint(
     emit_guarded(filtered, hint.as_deref(), guard_raw)
 }
 
+/// rtk-java-filters fork (WP-2C): [`print_with_hint`] for a command that opted in with
+/// [`RunOptions::always_recall`]. The raw output is stored, and the hint appended, on
+/// success as well as failure -- but only when what is shown leaves something out (D6).
+fn print_with_recall(
+    filtered: &str,
+    tee_raw: &str,
+    guard_raw: &str,
+    tee_label: &str,
+    exit_code: i32,
+) -> String {
+    let shown = recall_output(filtered, guard_raw, || {
+        crate::core::tee::always_recall_hint(tee_raw, tee_label, exit_code)
+    });
+    print!("{}", shown);
+    shown
+}
+
+/// What [`print_with_recall`] prints. `hint` stores the raw output and is only called once
+/// the guard has kept the filtered form and that form is not the raw output again: a run
+/// shown in full has nothing to recall, so it neither costs a store entry nor a hint line.
+///
+/// The guard then weighs the filtered form with its hint. Should the hint tip it back to the
+/// raw output, the stored copy goes unused; deciding that first would need the hint's length,
+/// which is only known once it is stored.
+fn recall_output(filtered: &str, raw: &str, hint: impl FnOnce() -> Option<String>) -> String {
+    let plain = guarded_output(filtered, None, raw, &[]);
+    if shows_raw(&plain, raw) {
+        return plain;
+    }
+    guarded_output(filtered, hint().as_deref(), raw, &[])
+}
+
+/// Whether `shown` is every line of `raw` and nothing else.
+///
+/// Line by line, so a filter that only rewrote CRLF endings has left nothing out; and in any
+/// order, because a streamed filter sees stdout and stderr interleaved while `raw` holds
+/// stdout followed by stderr.
+fn shows_raw(shown: &str, raw: &str) -> bool {
+    let mut shown: Vec<&str> = shown.lines().collect();
+    let mut raw: Vec<&str> = raw.lines().collect();
+    if shown.len() != raw.len() {
+        return false;
+    }
+    shown.sort_unstable();
+    raw.sort_unstable();
+    shown == raw
+}
+
+#[cfg(test)]
+mod always_recall_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const HINT: &str = "[full output: rtk recall 0123456789abcdef (40 lines)]";
+
+    fn bulky_raw() -> String {
+        "[INFO] Download from central: org/example/a/1.0/a-1.0.pom\n".repeat(40)
+    }
+
+    /// Success or failure alike, a shortened run gets the hint after its summary.
+    #[test]
+    fn a_shortened_run_gets_the_hint() {
+        let out = recall_output("BUILD SUCCESS", &bulky_raw(), || Some(HINT.to_string()));
+        assert_eq!(out, format!("BUILD SUCCESS\n{}\n", HINT));
+    }
+
+    /// D6: raw passed through unchanged → nothing to recall, and nothing is stored.
+    #[test]
+    fn a_run_shown_in_full_is_neither_stored_nor_hinted() {
+        let raw = bulky_raw();
+        let called = Cell::new(false);
+        let out = recall_output(&raw, &raw, || {
+            called.set(true);
+            Some(HINT.to_string())
+        });
+        assert_eq!(out, raw);
+        assert!(!called.get(), "the raw output must not be stored");
+    }
+
+    /// The guard's own fallback is a passthrough too.
+    #[test]
+    fn a_filter_the_guard_overrules_is_not_hinted() {
+        let raw = "ok\n";
+        let called = Cell::new(false);
+        let out = recall_output("a summary longer than the output itself", raw, || {
+            called.set(true);
+            Some(HINT.to_string())
+        });
+        assert_eq!(out, raw);
+        assert!(!called.get());
+    }
+
+    /// The hint costs bytes of its own: when it would make the output bigger than the raw
+    /// output, the raw output wins and is shown without one.
+    #[test]
+    fn a_hint_that_outweighs_the_saving_yields_the_raw_output() {
+        let raw = "line one of two\nline two of two\n";
+        let out = recall_output("line one of two", raw, || Some(HINT.to_string()));
+        assert_eq!(out, raw);
+    }
+
+    /// D7: the store could not be written → the notice takes the hint's place.
+    #[test]
+    fn an_unavailable_store_is_announced() {
+        let out = recall_output("BUILD SUCCESS", &bulky_raw(), || {
+            Some(crate::core::tee::RECALL_UNAVAILABLE.to_string())
+        });
+        assert_eq!(
+            out,
+            format!("BUILD SUCCESS\n{}\n", crate::core::tee::RECALL_UNAVAILABLE)
+        );
+    }
+
+    /// A hint source with no line to offer (`always_recall_hint` on empty output): the
+    /// summary alone, with no stray blank line.
+    #[test]
+    fn no_hint_line_adds_nothing() {
+        let out = recall_output("BUILD SUCCESS", &bulky_raw(), || None);
+        assert_eq!(out, "BUILD SUCCESS\n");
+    }
+
+    #[test]
+    fn shows_raw_ignores_line_endings_and_order_but_not_lines() {
+        assert!(shows_raw("a\nb\n", "a\r\nb\r\n"));
+        assert!(shows_raw("a\nb", "a\nb\n"));
+        assert!(shows_raw("err\nout\n", "out\nerr\n"));
+        assert!(!shows_raw("a\n", "a\nb\n"));
+        assert!(!shows_raw("a\nb\nc\n", "a\nb\n"));
+        assert!(!shows_raw("a\na\n", "a\nb\n"));
+        assert!(shows_raw("", ""));
+    }
+}
+
 #[cfg(test)]
 mod guarded_output_tests {
     use super::*;
@@ -218,6 +351,8 @@ pub struct RunOptions<'a> {
     /// `[]`. See [`guard_stdout`]. Not consulted when `tee_label` is set.
     pub clean_outputs: &'a [&'a str],
     pub unguarded_help: bool,
+    /// rtk-java-filters fork: see [`RunOptions::always_recall`]. Needs `tee_label`.
+    pub always_recall: bool,
 }
 
 impl<'a> RunOptions<'a> {
@@ -270,11 +405,13 @@ impl<'a> RunOptions<'a> {
     /// default. Spec (plan §5.4, decisions D5–D7):
     /// - output was shortened → save the raw output and append
     ///   `[full output: rtk recall <hash> (N lines)]`; raw passed through unchanged → no hint;
-    /// - recall store unavailable → `[full output not saved: recall store unavailable]`.
+    /// - recall store unavailable, or recovery turned off by the user (`mode = "disabled"`,
+    ///   `RTK_RECALL=0`) → `[full output not saved: recall store unavailable]`.
     ///
-    /// Skeleton (WP-2S): a no-op. WP-2C implements it.
-    #[allow(dead_code)] // no caller until WP-2C wires up mvn/gradlew
-    pub fn always_recall(self) -> Self {
+    /// In tee mode the hint names the file: `[full output: <path> (N lines)]`. Takes effect
+    /// only together with a tee label ([`RunOptions::with_tee`]).
+    pub fn always_recall(mut self) -> Self {
+        self.always_recall = true;
         self
     }
 }
@@ -351,7 +488,11 @@ where
     // The guard governs the stdout rtk replaces. stderr is forwarded separately below, and
     // only ever shrinks there, so it cannot push the total past what the command emitted.
     let shown = if let Some(label) = opts.tee_label {
-        print_with_hint(&filtered, raw, raw_for_tracking, label, exit_code)
+        if opts.always_recall {
+            print_with_recall(&filtered, raw, raw_for_tracking, label, exit_code)
+        } else {
+            print_with_hint(&filtered, raw, raw_for_tracking, label, exit_code)
+        }
     } else if opts.no_trailing_newline {
         // The filters that opt out own their line endings: what they return is already
         // exactly what the command would have printed, terminator included.
@@ -642,11 +783,21 @@ fn run_inner(
                 stream::run_streaming(&mut cmd, StdinMode::Null, FilterMode::Streaming(filter))
                     .with_context(|| format!("Failed to run {}", tool_name))?;
 
-            if let Some(label) = opts.tee_label
-                && let Some(hint) =
+            if let Some(label) = opts.tee_label {
+                // The lines are already out, so there is no guard to weigh the hint against:
+                // an opted-in command gets one whenever the filter left something out.
+                let hint = if opts.always_recall {
+                    if shows_raw(&result.filtered, &result.raw) {
+                        None
+                    } else {
+                        crate::core::tee::always_recall_hint(&result.raw, label, result.exit_code)
+                    }
+                } else {
                     crate::core::tee::tee_and_hint(&result.raw, label, result.exit_code)
-            {
-                println!("{}", hint);
+                };
+                if let Some(hint) = hint {
+                    println!("{}", hint);
+                }
             }
 
             timer.track(

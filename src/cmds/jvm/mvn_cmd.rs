@@ -1941,28 +1941,28 @@ fn run_tool(args: &[String], daemon: bool, verbose: u8) -> Result<i32> {
             tool,
             &args_display,
             |raw: &str| filter_quiet(raw, daemon),
-            RunOptions::with_tee("mvn_quiet"),
+            RunOptions::with_tee("mvn_quiet").always_recall(),
         ),
         MvnRoute::Filtered(MvnPhase::Test) => runner::run_filtered(
             new_mvn_command(args, daemon),
             tool,
             &args_display,
             move |raw: &str| filter_surefire(raw, daemon),
-            RunOptions::with_tee("mvn_test"),
+            RunOptions::with_tee("mvn_test").always_recall(),
         ),
         MvnRoute::Filtered(MvnPhase::Compile) => runner::run_filtered(
             new_mvn_command(args, daemon),
             tool,
             &args_display,
             move |raw: &str| filter_compile(raw, daemon),
-            RunOptions::with_tee("mvn_compile"),
+            RunOptions::with_tee("mvn_compile").always_recall(),
         ),
         MvnRoute::Filtered(MvnPhase::Package) => runner::run_filtered(
             new_mvn_command(args, daemon),
             tool,
             &args_display,
             move |raw: &str| filter_package(raw, daemon),
-            RunOptions::with_tee("mvn_package"),
+            RunOptions::with_tee("mvn_package").always_recall(),
         ),
     }
 }
