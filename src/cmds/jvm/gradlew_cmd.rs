@@ -1,3 +1,6 @@
+use crate::core::arg_tokenizer::{
+    DashDashRole, Dialect, Token, TokenKind, ValueSpec, before_dashdash, tokenize_grammar,
+};
 use crate::core::runner::{self, RunOptions};
 use crate::core::shell::display_args;
 use crate::core::stream::StreamFilter;
@@ -29,15 +32,94 @@ enum GradlewTask {
     Other,
 }
 
+// ── Argument grammar ────────────────────────────────────────────────────────
+
+/// Gradle's parser is `org.gradle.cli`: POSIX-style clusters (`-Dk=v`, `-x test`), and `--`
+/// ends only the *global* option region — tasks and their options may follow it.
+const GRADLE_DIALECT: Dialect = Dialect {
+    dash_dash: DashDashRole::EndsGlobalOptions,
+    ..Dialect::Posix
+};
+
+/// Value-taking options. Global ones are transcribed from `gradlew --help` (8.14.3); task
+/// options are per task and not listed there, so the common ones are added by hand. A
+/// value-taking task option missing here makes its value look like a task name, which at
+/// worst routes the run to `Other` (unfiltered passthrough).
+fn gradle_takes_value(kind: TokenKind, name: &str) -> Option<ValueSpec> {
+    let takes = match kind {
+        TokenKind::Short => matches!(
+            name,
+            "b" | "c" | "D" | "F" | "g" | "I" | "M" | "P" | "p" | "x"
+        ),
+        TokenKind::Long => matches!(
+            name,
+            // global options
+            "build-file"
+                | "settings-file"
+                | "configuration-cache-problems"
+                | "console"
+                | "system-prop"
+                | "dependency-verification"
+                | "gradle-user-home"
+                | "init-script"
+                | "include-build"
+                | "write-verification-metadata"
+                | "max-workers"
+                | "project-prop"
+                | "project-dir"
+                | "priority"
+                | "project-cache-dir"
+                | "update-locks"
+                | "warning-mode"
+                | "exclude-task"
+                // task options: test, dependencies/dependencyInsight, bootRun/run, help, tasks, init, wrapper
+                | "tests"
+                | "configuration"
+                | "dependency"
+                | "args"
+                | "task"
+                | "group"
+                | "type"
+                | "dsl"
+                | "package"
+                | "project-name"
+                | "test-framework"
+                | "gradle-version"
+                | "distribution-type"
+                | "gradle-distribution-url"
+                | "gradle-distribution-sha256-sum"
+        ),
+        TokenKind::Positional | TokenKind::DashDash => false,
+    };
+    takes.then(ValueSpec::value)
+}
+
+fn gradle_tokens(args: &[String]) -> Vec<Token<'_>> {
+    tokenize_grammar(args, &gradle_takes_value, GRADLE_DIALECT)
+}
+
+/// `--stacktrace`/`--info`/`--debug`/`--full-stacktrace` (or `-s`/`-i`/`-d`/`-S`) mean the
+/// user asked for the full output. Only the global region counts: past `--` the same words
+/// are task options.
+fn is_verbose(args: &[String]) -> bool {
+    let tokens = gradle_tokens(args);
+    before_dashdash(&tokens).iter().any(|t| match t.kind {
+        TokenKind::Long => matches!(t.text, "stacktrace" | "full-stacktrace" | "info" | "debug"),
+        TokenKind::Short => matches!(t.text, "s" | "S" | "i" | "d"),
+        TokenKind::Positional | TokenKind::DashDash => false,
+    })
+}
+
 fn detect_task(args: &[String]) -> GradlewTask {
-    // Use the last non-flag, non-clean task to determine the filter.
+    // Use the last task (free positional), ignoring `clean`, to determine the filter.
+    // Option values (`--tests <pattern>`, `-x test`, `-Pk=v`) are not tasks.
     // Example: `clean assembleDebug` → Build (last non-clean task).
     // Note: for mixed-task invocations like `test assemble`, last wins.
-    let task = args
+    let task = gradle_tokens(args)
         .iter()
-        .filter(|a| !a.starts_with('-') && a.to_lowercase() != "clean")
-        .map(|s| s.to_lowercase())
-        .next_back()
+        .filter(|t| t.is_free_positional())
+        .map(|t| t.text.to_lowercase())
+        .rfind(|t| t != "clean")
         .unwrap_or_default();
 
     if task.contains("connected") {
@@ -120,10 +202,7 @@ impl StreamFilter for BuildLineFilter {
 
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     // Verbose flags bypass filtering — user wants full output
-    if args
-        .iter()
-        .any(|a| a == "--stacktrace" || a == "--info" || a == "--debug" || a == "--full-stacktrace")
-    {
+    if is_verbose(args) {
         let osargs: Vec<OsString> = args.iter().map(OsString::from).collect();
         return runner::run_passthrough(gradlew_binary(), &osargs, verbose);
     }
@@ -1386,20 +1465,86 @@ BUILD SUCCESSFUL in 1s"#;
         );
     }
 
+    fn argv(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
     #[test]
     fn test_verbose_flag_detection() {
-        // Verify that verbose flags are detected correctly
-        let stacktrace_args = ["assembleDebug".to_string(), "--stacktrace".to_string()];
-        assert!(stacktrace_args.iter().any(|a| a == "--stacktrace"
-            || a == "--info"
-            || a == "--debug"
-            || a == "--full-stacktrace"));
+        for verbose in [
+            "assembleDebug --stacktrace",
+            "testDebugUnitTest --info",
+            "test --debug",
+            "test --full-stacktrace",
+            "test -s",
+            "test -S",
+            "test -i",
+            "build -d",
+            "test -is",
+        ] {
+            assert!(is_verbose(&argv(verbose)), "{verbose}");
+        }
+        for quiet in [
+            "test",
+            "test -Dorg.gradle.debug=true",
+            "test -PlabTestLogging",
+            "bootRun --debug-jvm",
+            "test --tests --info", // `--info` is the value of `--tests`
+            "-- test --info",      // past `--` it is a task option
+        ] {
+            assert!(!is_verbose(&argv(quiet)), "{quiet}");
+        }
+    }
 
-        let info_args = ["testDebugUnitTest".to_string(), "--info".to_string()];
-        assert!(info_args.iter().any(|a| a == "--stacktrace"
-            || a == "--info"
-            || a == "--debug"
-            || a == "--full-stacktrace"));
+    // ── G11：option values are not tasks ────────────────────────────────────
+
+    #[test]
+    fn test_detect_tests_filter_value_is_not_a_task() {
+        // jvm_lab fixtures: `--tests com.example.lab.fail.single.*` used to route to Other
+        for args in [
+            "test --tests com.example.lab.fail.single.*",
+            "test --tests=com.example.lab.pass.*",
+            "test -PlabTestLogging --tests com.example.lab.fail.context.*",
+            ":app:testDebugUnitTest --tests com.example.Foo --tests com.example.Bar",
+        ] {
+            assert_eq!(detect_task(&argv(args)), GradlewTask::Test, "{args}");
+        }
+    }
+
+    #[test]
+    fn test_detect_exclude_task_value_is_not_a_task() {
+        // `build -x test` used to be routed to the test filter
+        assert_eq!(detect_task(&argv("build -x test")), GradlewTask::Build);
+        assert_eq!(
+            detect_task(&argv("build --exclude-task test")),
+            GradlewTask::Build
+        );
+    }
+
+    #[test]
+    fn test_detect_configuration_value_is_not_a_task() {
+        assert_eq!(
+            detect_task(&argv("dependencies --configuration runtimeClasspath")),
+            GradlewTask::Dependencies
+        );
+    }
+
+    #[test]
+    fn test_detect_system_and_project_props_are_not_tasks() {
+        assert_eq!(
+            detect_task(&argv("assembleRelease -Pflavor=testRelease -Dx=test")),
+            GradlewTask::Build
+        );
+        assert_eq!(
+            detect_task(&argv("assembleRelease -P flavor=testRelease")),
+            GradlewTask::Build
+        );
+    }
+
+    #[test]
+    fn test_detect_tasks_after_dash_dash() {
+        // `--` ends only the global options; tasks may follow it
+        assert_eq!(detect_task(&argv("--offline -- test")), GradlewTask::Test);
     }
 
     #[test]
