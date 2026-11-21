@@ -48,7 +48,7 @@ See module docs and the gradle PR (`feat/gradlew-android-support`) for rationale
 
 ## Shared Java components (fork-only)
 
-Added by the `java-filters` fork; not in upstream. Not yet wired into `mvn_cmd.rs` / `gradlew_cmd.rs` — until then each file carries `#![allow(dead_code)]`, removed by the change that connects it.
+Added by the `java-filters` fork; not in upstream. The files below are not yet wired into `mvn_cmd.rs` / `gradlew_cmd.rs` — until then each carries `#![allow(dead_code)]`, removed by the change that connects it. The full-output hint (last section) is already wired.
 
 ### Stack-trace folding (`stack_trace.rs`)
 
@@ -59,3 +59,13 @@ Added by the `java-filters` fork; not in upstream. Not yet wired into `mvn_cmd.r
 - **Folded** — runs of ≥ 2 foldable frames become `{indent}… {n} frames omitted ({groups})`, groups from the fixed table in this order: `spring`, `tomcat`, `hibernate`, `junit`, `jdk`, `cglib`, `other`. A single foldable frame stays verbatim (a marker would not be shorter).
 - **Segment cap** — `max_frames_per_segment` counts visible lines after folding; over the cap, head and tail are kept and the middle becomes one marker (`0` = no cap). The bottom cause is exempt: a segment is "bottom" unless the next non-blank, non-`... N more` line is `Caused by:`, so Gradle's blank line before `Caused by:` is looked past.
 - **Formats** — loader/module prefixes (`java.base/`, Gradle's `app//`) are stripped before package matching; tab and space indentation may mix; CRLF input keeps its `\r` on verbatim lines and markers inherit it (the `jvm_lab` fixtures are byte-exact CRLF captures).
+
+### Full-output hint (`RunOptions::always_recall`)
+
+Upstream stores raw output for `rtk recall` only on failure (and only above 500 bytes), so a successful `mvn` / `gradlew` run that was shortened leaves the agent no way back. Every `RunOptions` built in `mvn_cmd.rs` / `gradlew_cmd.rs` calls `.always_recall()`, which changes that for these commands only (the logic lives in `src/core/runner.rs` and `src/core/tee.rs`; other commands keep upstream behaviour):
+
+- **Something left out** → the raw output is stored, success or failure, and the output ends with `[full output: rtk recall <hash> (N lines)]` (tee mode: `[full output: <path> (N lines)]`). No 500-byte floor.
+- **Shown in full** → nothing stored, no hint. "In full" means the same multiset of lines as the raw output, ignoring CRLF and order (a streamed filter sees stdout and stderr interleaved).
+- **Nothing saved** → `[full output not saved: recall store unavailable]`, both when the store cannot be written and when the user turned recovery off (`mode = "disabled"`, `RTK_RECALL=0`, `RTK_TEE=0`). This departs from upstream's "a disabled store emits nothing": the agent must know there is no full copy to fetch.
+- **Needs a tee label** — `.always_recall()` has no effect without `.with_tee(label)`. A new `RunOptions` call in these files must set both.
+- Golden tests of filter functions never contain the hint: `runner` appends it after the filter. Recall usage per label (`mvn_test`, `gradlew_build`, …) shows in `rtk gain --recalls`.
