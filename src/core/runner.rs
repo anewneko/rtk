@@ -264,6 +264,19 @@ impl<'a> RunOptions<'a> {
         self.clean_outputs = outputs;
         self
     }
+
+    /// rtk-java-filters fork: opt in to the full-output hint on every filtered run, not only
+    /// on failure. Only commands that call this change behaviour; all others keep RTK's
+    /// default. Spec (plan §5.4, decisions D5–D7):
+    /// - output was shortened → save the raw output and append
+    ///   `[full output: rtk recall <hash> (N lines)]`; raw passed through unchanged → no hint;
+    /// - recall store unavailable → `[full output not saved: recall store unavailable]`.
+    ///
+    /// Skeleton (WP-2S): a no-op. WP-2C implements it.
+    #[allow(dead_code)] // no caller until WP-2C wires up mvn/gradlew
+    pub fn always_recall(self) -> Self {
+        self
+    }
 }
 
 /// The stdout to show: `filtered`, unless it costs more tokens than `raw`.
