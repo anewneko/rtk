@@ -30,9 +30,6 @@
 //! - 前綴處理：`mvnd` 的 `[module] ` 前綴、log 時間戳等由呼叫端剝除與加回，
 //!   folder 只處理純 stack trace 文字。
 
-// 還沒有正式呼叫端；WP-3M／WP-3G 接入後移除。
-#![allow(dead_code)]
-
 use regex::Regex;
 use std::sync::LazyLock;
 

@@ -26,9 +26,6 @@
 //!
 //! 使用者在 `config.toml` 明確寫的值只做 trim、去掉空字串，不套用上述過濾。
 
-// 骨架階段還沒有呼叫端；WP-3M／WP-3G 接入後移除。
-#![allow(dead_code)]
-
 use regex::Regex;
 use std::path::Path;
 use std::sync::LazyLock;
