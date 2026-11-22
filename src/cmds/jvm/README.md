@@ -48,7 +48,7 @@ See module docs and the gradle PR (`feat/gradlew-android-support`) for rationale
 
 ## Shared Java components (fork-only)
 
-Added by the `java-filters` fork; not in upstream. The files below are not yet wired into `mvn_cmd.rs` / `gradlew_cmd.rs` — until then each carries `#![allow(dead_code)]`, removed by the change that connects it. The full-output hint (last section) is already wired.
+Added by the `java-filters` fork; not in upstream. `stack_trace.rs`, `project_info.rs` and `spring_log.rs` are not yet wired into `mvn_cmd.rs` / `gradlew_cmd.rs` — until then each carries `#![allow(dead_code)]`, removed by the change that connects it. `invariants.rs` is test-only. The full-output hint (last section) is already wired. Each file's `//!` header holds the full rule table; the sections below are the summary.
 
 ### Stack-trace folding (`stack_trace.rs`)
 
@@ -59,6 +59,37 @@ Added by the `java-filters` fork; not in upstream. The files below are not yet w
 - **Folded** — runs of ≥ 2 foldable frames become `{indent}… {n} frames omitted ({groups})`, groups from the fixed table in this order: `spring`, `tomcat`, `hibernate`, `junit`, `jdk`, `cglib`, `other`. A single foldable frame stays verbatim (a marker would not be shorter).
 - **Segment cap** — `max_frames_per_segment` counts visible lines after folding; over the cap, head and tail are kept and the middle becomes one marker (`0` = no cap). The bottom cause is exempt: a segment is "bottom" unless the next non-blank, non-`... N more` line is `Caused by:`, so Gradle's blank line before `Caused by:` is looked past.
 - **Formats** — loader/module prefixes (`java.base/`, Gradle's `app//`) are stripped before package matching; tab and space indentation may mix; CRLF input keeps its `\r` on verbatim lines and markers inherit it (the `jvm_lab` fixtures are byte-exact CRLF captures).
+
+### User packages (`project_info.rs`)
+
+`detect_user_packages(cwd)` decides which frames are the user's own code, feeding `FoldOptions::user_packages`:
+
+1. **Inferred** — read from the top level of `cwd` only (regex, no XML crate): `pom.xml` `<project><groupId>` (falling back to `<parent><groupId>`), `group` in `build.gradle` / `build.gradle.kts` (all occurrences), `group=` in `gradle.properties`; union when several exist. A value must be a valid package name with at least two segments and must not overlap a known framework root (`FRAMEWORK_ROOTS`, e.g. a bare `spring-boot-starter-parent` parent), otherwise it is dropped.
+2. **Configured** — `[jvm] user_packages` in the global `config.toml`, used only when nothing was inferred. Taken as written (trimmed, empties removed).
+3. **Unknown** — the caller passes an empty list (conservative mode).
+
+Callers pass `crate::core::user_dirs::current_dir()`, not `std::env::current_dir()`. `FRAMEWORK_ROOTS` mirrors the roots of `stack_trace.rs`'s `KNOWN_PREFIXES` plus `jakarta`; keep the two in sync.
+
+### Spring Boot log (`spring_log.rs`)
+
+`SpringLogFilter` (streaming) and `filter_spring_log` (whole text) run each line through classify → `StackTraceFolder` → dedup. Classification is per line, with no tracking of which continuation belongs to which log record:
+
+- **Dropped** — `INFO` (except `Started … in …` and `… started on port …`), `DEBUG`, `TRACE` log lines; the banner; the whole `CONDITIONS EVALUATION REPORT`; Spring's fixed `Error starting ApplicationContext. To display the condition …` line.
+- **Rewritten** — kept log lines become `LEVEL logger: message` (timestamp, PID, application name and thread removed; message untouched).
+- **Verbatim** — everything else: stack traces (folded), the `APPLICATION FAILED TO START` report with `Description:` / `Action:`, MockMvc dumps, and the build tool's own lines. Unrecognised log formats are never touched, so they only cost savings.
+- **Markers** — every dropped run becomes `{indent}… {n} lines omitted ({kinds})` in place, `n` counting non-blank lines, e.g. `… 9 lines omitted (banner, INFO)`. Consecutive identical lines (compared after rewriting) collapse to one with a ` (×N)` suffix; frames, `... N more` and blank lines are never deduplicated.
+- Leading whitespace (Gradle testLogging's 4-space indent) and trailing `\r` survive on kept lines.
+
+### Invariant checks (`invariants.rs`, test-only)
+
+`assert_invariants(raw, &filtered)` is called from filter tests and fails with a readable report. `raw` must be what the runner hands the filter — stdout followed by stderr — not the `2>&1` interleaving of the `jvm_lab` fixtures. Lines are compared on their core (ANSI, `\r`, Maven `[ERROR]`-style tags and Spring log prefixes removed), and four rules apply:
+
+- `WHITELIST` — lines containing `ERROR`, `FAILURE`, `Exception`, `Caused by:` or `BUILD FAILED` must survive, except as a repeated line, Maven help boilerplate, or a counted omission marker in the same place.
+- `CAUSE_CHAIN` — a kept exception keeps its exact `Caused by:` / `Suppressed:` sequence.
+- `ROOT_CAUSE` — every chain's root cause class name appears at least once.
+- `OMISSION_MARKER` — kept frames are a subsequence of the original, and every omitted run has a `… N frames omitted (groups)` marker with the right `N` in the same place.
+
+The checker deliberately re-parses exceptions instead of reusing `stack_trace.rs`, so a shared parsing mistake cannot hide itself. Loosening a rule (new boilerplate, new marker format) needs the coordinator's sign-off.
 
 ### Full-output hint (`RunOptions::always_recall`)
 
