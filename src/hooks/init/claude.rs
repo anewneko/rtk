@@ -446,7 +446,7 @@ pub(super) fn required_claude_events_scoped(
     match scope {
         HookInstallScope::UserGlobal => vec![(
             PRE_TOOL_USE_KEY,
-            crate::hooks::constants::CLAUDE_PRE_MATCHER.to_string(),
+            crate::hooks::constants::CLAUDE_REWRITE_MATCHER.to_string(),
         )],
         HookInstallScope::ProjectExtra => Vec::new(),
     }
@@ -461,15 +461,19 @@ pub(super) fn claude_events_of(
         if site != rtk_engine::pipeline::SiteKind::Hook {
             continue;
         }
-        let key = match event {
-            rtk_engine::block::Event::BeforeTool => PRE_TOOL_USE_KEY,
-            rtk_engine::block::Event::AfterTool => POST_TOOL_USE_KEY,
-            rtk_engine::block::Event::Request => continue,
-        };
         let subjects = loaded.resolved.subjects_used(site, event);
-        if let Some(matcher) = crate::hooks::constants::claude_matcher(&subjects) {
-            out.push((key, matcher));
-        }
+        let entry = match event {
+            // PowerShell only on the rewrite side (fork, D9).
+            rtk_engine::block::Event::BeforeTool => {
+                crate::hooks::constants::claude_pre_matcher(&subjects)
+                    .map(|m| (PRE_TOOL_USE_KEY, m))
+            }
+            rtk_engine::block::Event::AfterTool => {
+                crate::hooks::constants::claude_matcher(&subjects).map(|m| (POST_TOOL_USE_KEY, m))
+            }
+            rtk_engine::block::Event::Request => None,
+        };
+        out.extend(entry);
     }
     out
 }
@@ -1318,7 +1322,7 @@ mod tests {
                 serde_json::json!({
                     "hooks": {
                         (PRE_TOOL_USE_KEY): [{
-                            "matcher": "Bash",
+                            "matcher": crate::hooks::constants::CLAUDE_REWRITE_MATCHER,
                             "hooks": [user_hook.clone(), rtk_hook]
                         }]
                     },
@@ -1362,6 +1366,58 @@ mod tests {
                 remaining.as_array().expect("remaining hooks").as_slice(),
                 &[user_hook]
             );
+        });
+    }
+
+    /// Fork (D9): a hook installed before PowerShell was covered keeps
+    /// `"matcher": "Bash"`; re-running `rtk init -g` widens RTK's own entry and
+    /// leaves other tools' entries alone.
+    #[test]
+    fn reinit_widens_a_bash_only_matcher_to_powershell() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |dir| {
+            let path = dir.join(SETTINGS_JSON);
+            let legacy = serde_json::json!({
+                "hooks": {
+                    (PRE_TOOL_USE_KEY): [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [{ "type": "command", "command": "other-tool" }]
+                        },
+                        {
+                            "matcher": "Bash",
+                            "hooks": [{ "type": "command", "command": CLAUDE_HOOK_COMMAND }]
+                        }
+                    ]
+                }
+            });
+            fs::write(&path, legacy.to_string()).expect("write legacy settings");
+            assert_eq!(
+                hook_gaps(&legacy, &required_claude_events()),
+                vec!["PreToolUse does not cover PowerShell".to_string()]
+            );
+
+            let install = || {
+                patch_settings_json_command(
+                    CLAUDE_HOOK_COMMAND,
+                    PatchMode::Auto,
+                    false,
+                    InitContext::default(),
+                    HookInstallScope::UserGlobal,
+                )
+                .expect("re-init")
+            };
+            assert_eq!(install(), PatchResult::Patched);
+            let after = read_json_file(&path)
+                .expect("read refreshed settings")
+                .expect("settings exist");
+            let entries = &after["hooks"][PRE_TOOL_USE_KEY];
+            assert_eq!(entries[0]["matcher"], "Bash", "non-RTK entry untouched");
+            assert_eq!(entries[1]["matcher"], "Bash|PowerShell");
+            assert_eq!(entries.as_array().expect("entries").len(), 2);
+            assert!(hook_gaps(&after, &required_claude_events()).is_empty());
+
+            assert_eq!(install(), PatchResult::AlreadyPresent);
         });
     }
 

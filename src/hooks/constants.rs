@@ -12,8 +12,17 @@ pub const BEFORE_TOOL_KEY: &str = "BeforeTool";
 
 /// Native Rust hook command for Claude Code (replaces rtk-rewrite.sh).
 pub const CLAUDE_HOOK_COMMAND: &str = "rtk hook claude";
-/// Tool matcher for the Claude Code PreToolUse rewrite hook.
+/// Tool matcher for the Claude Code PreToolUse rewrite hook. Codex's
+/// `hooks.json` shares it, so it stays `Bash`; Claude Code registers
+/// [`CLAUDE_REWRITE_MATCHER`] instead.
 pub const CLAUDE_PRE_MATCHER: &str = "Bash";
+/// Claude Code's PowerShell tool (fork, D9). The rewrite hook covers it for
+/// JVM build commands only: `hook_cmd::powershell_outside_scope`.
+pub const CLAUDE_POWERSHELL_TOOL: &str = "PowerShell";
+/// [`CLAUDE_PRE_MATCHER`] plus the PowerShell tool: what Claude Code's
+/// PreToolUse entry registers when no engine pipeline composes the matcher.
+#[cfg_attr(feature = "engine", allow(dead_code))]
+pub const CLAUDE_REWRITE_MATCHER: &str = "Bash|PowerShell";
 #[cfg(feature = "engine")]
 /// Claude Code tool names per engine subject. A pipeline that registers no
 /// rule for a subject must not spawn the hook for its tools, so the matcher
@@ -82,6 +91,22 @@ pub fn claude_matcher(subjects: &[rtk_engine::block::Subject]) -> Option<String>
             .position(|o| o == t)
             .unwrap_or(usize::MAX)
     });
+    Some(tools.join("|"))
+}
+
+#[cfg(feature = "engine")]
+/// The PreToolUse matcher: [`claude_matcher`] with the PowerShell tool right
+/// after `Bash` (fork, D9). Kept out of `claude_tools_for_subject` so the
+/// PostToolUse matcher, which feeds tool output to the posthook, stays as is.
+pub fn claude_pre_matcher(subjects: &[rtk_engine::block::Subject]) -> Option<String> {
+    let matcher = claude_matcher(subjects)?;
+    let mut tools: Vec<&str> = Vec::new();
+    for tool in matcher.split('|') {
+        tools.push(tool);
+        if tool == "Bash" {
+            tools.push(CLAUDE_POWERSHELL_TOOL);
+        }
+    }
     Some(tools.join("|"))
 }
 /// Native Rust hook command for Trae.
@@ -201,5 +226,28 @@ mod tests {
     fn a_proxy_only_subject_registers_nothing() {
         assert!(claude_matcher(&[Subject::ToolResult, Subject::Cache]).is_none());
         assert!(claude_matcher(&[]).is_none());
+    }
+
+    #[test]
+    fn rtk_default_pre_matcher_adds_powershell() {
+        let (resolved, _) = resolve(&[]);
+        let subjects = resolved.subjects_used(SiteKind::Hook, Event::BeforeTool);
+        assert_eq!(
+            claude_pre_matcher(&subjects).as_deref(),
+            Some(CLAUDE_REWRITE_MATCHER)
+        );
+    }
+
+    #[test]
+    fn pre_matcher_puts_powershell_right_after_bash_only() {
+        assert_eq!(
+            claude_pre_matcher(&[Subject::Read, Subject::Shell]).as_deref(),
+            Some("Bash|PowerShell|Read")
+        );
+        assert_eq!(
+            claude_pre_matcher(&[Subject::Read]).as_deref(),
+            Some("Read")
+        );
+        assert!(claude_pre_matcher(&[Subject::ToolResult]).is_none());
     }
 }

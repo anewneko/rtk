@@ -864,9 +864,17 @@ pub const RULES: &[RtkRule] = &[
         ..RtkRule::DEFAULT
     },
     RtkRule {
-        pattern: r"^(?:\./gradlew|gradlew\.bat|gradlew|gradle)(?:\s+(test|build|clean|assemble\w*|install\w*|check|lint\w*|dependencies))?(\s|$)",
+        // `.\gradlew.bat` / `.\gradlew` are the PowerShell spellings (fork, D9).
+        pattern: r"^(?:\.\\gradlew\.bat|\.\\gradlew|\./gradlew|gradlew\.bat|gradlew|gradle)(?:\s+(test|build|clean|assemble\w*|install\w*|check|lint\w*|dependencies))?(\s|$)",
         rtk_cmd: "rtk gradlew",
-        rewrite_prefixes: &["./gradlew", "gradlew.bat", "gradlew", "gradle"],
+        rewrite_prefixes: &[
+            ".\\gradlew.bat",
+            ".\\gradlew",
+            "./gradlew",
+            "gradlew.bat",
+            "gradlew",
+            "gradle",
+        ],
         category: "Build",
         savings_pct: 75.0,
         subcmd_savings: &[("test", 90.0), ("build", 80.0), ("check", 80.0)],
@@ -925,10 +933,18 @@ pub const RULES: &[RtkRule] = &[
         ..RtkRule::DEFAULT
     },
     RtkRule {
-        pattern: r"^(?:\./mvnw|mvnw\.cmd|mvnw|mvn)\b(?:\s+\S+)*?\s+(compile|test|integration-test|package|install|verify|deploy)\b",
+        // `.\mvnw.cmd` / `.\mvnw` are the PowerShell spellings (fork, D9).
+        pattern: r"^(?:\.\\mvnw\.cmd|\.\\mvnw|\./mvnw|mvnw\.cmd|mvnw|mvn)\b(?:\s+\S+)*?\s+(compile|test|integration-test|package|install|verify|deploy)\b",
         rtk_cmd: "rtk mvn",
         pipeline_safety: PipelineSafety::ProducerOnly,
-        rewrite_prefixes: &["./mvnw", "mvnw.cmd", "mvnw", "mvn"],
+        rewrite_prefixes: &[
+            ".\\mvnw.cmd",
+            ".\\mvnw",
+            "./mvnw",
+            "mvnw.cmd",
+            "mvnw",
+            "mvn",
+        ],
         category: "Build",
         savings_pct: 82.0,
         ..RtkRule::DEFAULT
@@ -1190,3 +1206,58 @@ pub const IGNORED_PREFIXES: &[&str] = &[
 pub const IGNORED_EXACT: &[&str] = &[
     "cd", "echo", "true", "false", "wait", "pwd", "bash", "sh", "fi", "done",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::super::registry::rewrite_command;
+
+    fn rewrite(cmd: &str) -> Option<String> {
+        rewrite_command(cmd, &[], &[])
+    }
+
+    /// Fork (D9): the PowerShell spellings of the project wrappers route to the
+    /// same rtk command as their POSIX spellings. `rtk mvn` / `rtk gradlew`
+    /// pick the wrapper again at run time, so the project's own Maven/Gradle
+    /// version is still what runs.
+    #[test]
+    fn powershell_wrapper_spellings_are_rewritten() {
+        for (cmd, want) in [
+            (r".\mvnw.cmd test", "rtk mvn test"),
+            (r".\mvnw test", "rtk mvn test"),
+            (
+                r".\mvnw.cmd -q -Dtest=PriceRoundingTest test",
+                "rtk mvn -q -Dtest=PriceRoundingTest test",
+            ),
+            (r".\gradlew.bat test", "rtk gradlew test"),
+            (r".\gradlew test", "rtk gradlew test"),
+            (
+                r".\gradlew.bat test --tests 'com.example.lab.fail.single.*'",
+                "rtk gradlew test --tests 'com.example.lab.fail.single.*'",
+            ),
+        ] {
+            assert_eq!(rewrite(cmd).as_deref(), Some(want), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn posix_wrapper_spellings_are_unchanged() {
+        for (cmd, want) in [
+            ("./mvnw test", "rtk mvn test"),
+            ("mvnw.cmd test", "rtk mvn test"),
+            ("mvn test", "rtk mvn test"),
+            ("./gradlew test", "rtk gradlew test"),
+            ("gradlew.bat test", "rtk gradlew test"),
+            ("gradle build", "rtk gradlew build"),
+        ] {
+            assert_eq!(rewrite(cmd).as_deref(), Some(want), "{cmd}");
+        }
+    }
+
+    /// The `.\` prefix is a whole word: a file that merely starts with the
+    /// wrapper's name is not the wrapper.
+    #[test]
+    fn powershell_prefix_needs_a_word_boundary() {
+        assert_eq!(rewrite(r".\mvnwx test"), None);
+        assert_eq!(rewrite(r".\gradlewx test"), None);
+    }
+}
