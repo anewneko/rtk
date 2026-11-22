@@ -6,14 +6,19 @@
 [ERROR] com.example.rtk.BoomTest.boom -- Time elapsed: 0.046 s <<< ERROR!
 java.lang.IllegalStateException: boom: errors-only class for fixture capture
 	at com.example.rtk.BoomTest.boom(BoomTest.java:8)
+	… 3 frames omitted (jdk)
 [INFO] Running com.example.rtk.CalcTest
 [ERROR] Tests run: 3, Failures: 1, Errors: 1, Skipped: 0, Time elapsed: 0.022 s <<< FAILURE! -- in com.example.rtk.CalcTest
 [ERROR] com.example.rtk.CalcTest.failOne -- Time elapsed: 0.007 s <<< FAILURE!
 org.opentest4j.AssertionFailedError: failOne: addition should equal five ==> expected: <5> but was: <4>
+	at org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+	… 4 frames omitted (junit)
 	at com.example.rtk.CalcTest.failOne(CalcTest.java:12)
+	… 3 frames omitted (jdk)
 [ERROR] com.example.rtk.CalcTest.failTwo -- Time elapsed: 0.004 s <<< ERROR!
 java.lang.IllegalStateException: failTwo: induced error for fixture capture
 	at com.example.rtk.CalcTest.failTwo(CalcTest.java:17)
+	… 3 frames omitted (jdk)
 [INFO] Results:
 [ERROR] Failures: 
 [ERROR]   CalcTest.failOne:12 failOne: addition should equal five ==> expected: <5> but was: <4>
