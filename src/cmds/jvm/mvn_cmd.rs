@@ -6,12 +6,14 @@
 //! mode toggle) that TOML DSL cannot express.
 
 use super::project_info::{UserPackages, detect_user_packages};
+use super::spring_log::{SpringLogFilter, filter_spring_log};
 use super::stack_trace::{FoldOptions, StackTraceFolder};
 use crate::core::arg_tokenizer::{
     Dialect, Token, TokenKind, ValueSpec, before_dashdash, has_flag, tokenize_grammar,
 };
 use crate::core::runner::{self, RunOptions};
 use crate::core::shell::display_args;
+use crate::core::stream::StreamFilter;
 use crate::core::truncate::CAP_WARNINGS;
 use crate::core::user_dirs;
 use crate::core::utils::{resolved_command, strip_ansi};
@@ -255,6 +257,9 @@ enum MvnRoute {
     Raw,
     Quiet,
     Filtered(MvnPhase),
+    /// `spring-boot:run` / `spring-boot:test-run` (fork, G7): the application's
+    /// console log through [`SpringRunFilter`].
+    SpringRun,
 }
 
 /// `-X`/`-e` mean the user asked for the full output, so nothing is filtered.
@@ -262,9 +267,31 @@ fn is_verbose(args: &[String]) -> bool {
     has_option(args, &["X", "debug", "e", "errors"])
 }
 
+/// The last goal runs the application: `spring-boot:run` / `spring-boot:test-run`, by
+/// the plugin prefix or its full `org.springframework.boot:spring-boot-maven-plugin[:version]`
+/// coordinates.
+fn is_spring_run(args: &[String]) -> bool {
+    let goals = goals(args);
+    let Some(last) = goals.last() else {
+        return false;
+    };
+    let Some((plugin, goal)) = last.rsplit_once(':') else {
+        return false;
+    };
+    let plugin = plugin.split(':').take(2).collect::<Vec<_>>().join(":");
+    matches!(goal, "run" | "test-run")
+        && matches!(
+            plugin.as_str(),
+            "spring-boot" | "org.springframework.boot:spring-boot-maven-plugin"
+        )
+}
+
 fn route(args: &[String]) -> MvnRoute {
     if is_verbose(args) {
         return MvnRoute::Raw;
+    }
+    if is_spring_run(args) {
+        return MvnRoute::SpringRun;
     }
     let phase = detect_phase(args);
     if !matches!(phase, MvnPhase::Passthrough) && is_quiet(args) {
@@ -337,13 +364,132 @@ impl<'a> PrefixedFolder<'a> {
     }
 }
 
-/// Fold a whole buffered block into `out`.
-fn fold_lines_into(lines: &[&str], opts: FoldOptions, daemon: bool, out: &mut String) {
-    let mut folder = PrefixedFolder::new(opts, daemon);
-    for l in lines {
-        folder.feed(l, out);
+// ── Spring Boot log inside failing blocks (fork: G4) ─────────────────────────
+
+/// mvnd's `[module] ` prefix of `line` (empty for plain `mvn`, see [`strip_module_tag`]).
+fn module_prefix(line: &str, daemon: bool) -> &str {
+    &line[..line.len() - strip_module_tag(line, daemon).len()]
+}
+
+/// Compact a buffered Surefire block (the forked test JVM's console output for
+/// one class) into `out`. Each run of lines with the same mvnd prefix goes
+/// through [`filter_spring_log`] — banner, INFO/DEBUG/TRACE logs and the
+/// condition report become counted markers, WARN/ERROR logs are kept as
+/// `LEVEL logger: message`, stack traces fold — and then through
+/// [`collapse_mockmvc_print`]. Everything else the block holds (the test's own
+/// prints, `APPLICATION FAILED TO START`) stays, as upstream kept the whole
+/// failing block.
+fn compact_block_into(lines: &[&str], opts: FoldOptions, daemon: bool, out: &mut String) {
+    let mut start = 0;
+    while start < lines.len() {
+        let prefix = module_prefix(lines[start], daemon);
+        let len = lines[start..]
+            .iter()
+            .take_while(|l| module_prefix(l, daemon) == prefix)
+            .count();
+        let cores: Vec<&str> = lines[start..start + len]
+            .iter()
+            .map(|l| &l[prefix.len()..])
+            .collect();
+        let filtered = filter_spring_log(&cores.join("\n"), &opts);
+        for l in collapse_mockmvc_print(filtered.lines()) {
+            out.push_str(prefix);
+            out.push_str(&l);
+            out.push('\n');
+        }
+        start += len;
     }
-    folder.finish(out);
+}
+
+/// Collapse a MockMvc `print()` dump (G4) into one `… N lines omitted (MockMvc print)`
+/// marker at its position. The dump starts at `MockHttpServletRequest:`; its
+/// seven section headers share that indentation and their `key = value` fields
+/// sit deeper. The assertion message in the failure trail already says what
+/// differed and the full output has the rest; only a `Resolved Exception:`
+/// whose `Type` is not `null` (a server-side exception the assertion cannot
+/// show) keeps its header and type. Same rule as `gradlew_cmd.rs` (WP-4G). `N`
+/// counts non-blank lines; blank lines inside the dump go with it.
+fn collapse_mockmvc_print<'s>(lines: impl Iterator<Item = &'s str>) -> Vec<String> {
+    static FIELD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z ]* = ").unwrap());
+    const SECTIONS: &[&str] = &[
+        "MockHttpServletRequest:",
+        "Handler:",
+        "Async:",
+        "Resolved Exception:",
+        "ModelAndView:",
+        "FlashMap:",
+        "MockHttpServletResponse:",
+    ];
+
+    let lines: Vec<&str> = lines.collect();
+    let mut out = Vec::new();
+    // Inside a dump: the indentation of its section headers.
+    let mut base: Option<usize> = None;
+    let mut omitted = 0usize;
+    let mut blanks: Vec<&str> = Vec::new();
+    let mut keep_next_field = false;
+    let flush = |omitted: &mut usize, base: usize, out: &mut Vec<String>| {
+        if *omitted > 0 {
+            let noun = if *omitted == 1 { "line" } else { "lines" };
+            out.push(format!(
+                "{}… {omitted} {noun} omitted (MockMvc print)",
+                " ".repeat(base)
+            ));
+            *omitted = 0;
+        }
+    };
+    for (i, &line) in lines.iter().enumerate() {
+        let t = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if base.is_none() && t == SECTIONS[0] {
+            base = Some(indent);
+        }
+        let Some(b) = base else {
+            out.push(line.to_string());
+            continue;
+        };
+        if t.is_empty() {
+            blanks.push(line);
+            continue;
+        }
+        let keep = if indent == b && SECTIONS.contains(&t) {
+            let next = lines[i + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty());
+            keep_next_field = t == "Resolved Exception:"
+                && next.is_some_and(|n| n.starts_with("Type = ") && n != "Type = null");
+            Some(keep_next_field)
+        } else if indent > b && FIELD.is_match(t) {
+            Some(std::mem::take(&mut keep_next_field))
+        } else {
+            None
+        };
+        match keep {
+            Some(true) => {
+                flush(&mut omitted, b, &mut out);
+                blanks.clear();
+                out.push(line.to_string());
+            }
+            Some(false) => {
+                blanks.clear();
+                omitted += 1;
+            }
+            None => {
+                // The dump is over: the line and the blanks before it are not part of it.
+                flush(&mut omitted, b, &mut out);
+                base = None;
+                out.extend(blanks.drain(..).map(str::to_string));
+                out.push(line.to_string());
+            }
+        }
+    }
+    if let Some(b) = base {
+        flush(&mut omitted, b, &mut out);
+    }
+    out.extend(blanks.into_iter().map(str::to_string));
+    out
 }
 
 // ── Output after the BUILD footer (fork: G13) ────────────────────────────────
@@ -369,15 +515,20 @@ fn has_whitelist_keyword(line: &str) -> bool {
 /// where no keep-list rule expects it. Upstream dropped it all silently.
 ///
 /// After the footer, every line the keep-list does not keep and that is not
-/// Maven's own `[LEVEL]` output comes here: whitelist lines, exception headers
-/// and stack traces (folded) are kept in place, every other run of lines
-/// becomes one `… N lines omitted` marker at its position. Blank lines carry
-/// nothing and are neither kept nor counted.
+/// Maven's own `[LEVEL]` output comes here, through a [`SpringLogFilter`]
+/// first (fork, G4): the condition report, banner and INFO logs become its
+/// counted markers, stack traces fold. Of what it returns, whitelist lines,
+/// exception headers, stack traces and WARN logs are kept in place; every
+/// other run of lines — Spring's markers merged in — becomes one
+/// `… N lines omitted (kinds)` marker at its position, `stderr` naming the
+/// lines dropped here. Blank lines carry nothing and are neither kept nor
+/// counted.
 struct StderrTail<'a> {
     saw_footer: bool,
     after_footer: bool,
-    folder: StackTraceFolder<'a>,
+    spring: SpringLogFilter<'a>,
     omitted: usize,
+    kinds: Vec<String>,
 }
 
 impl<'a> StderrTail<'a> {
@@ -385,8 +536,9 @@ impl<'a> StderrTail<'a> {
         Self {
             saw_footer: false,
             after_footer: false,
-            folder: StackTraceFolder::new(opts),
+            spring: SpringLogFilter::new(opts),
             omitted: 0,
+            kinds: Vec::new(),
         }
     }
 
@@ -407,7 +559,7 @@ impl<'a> StderrTail<'a> {
         if !self.after_footer || lane_rest_level(core).is_some() {
             return false;
         }
-        let released = self.folder.feed_line(line);
+        let released = self.spring.feed_line(line);
         self.classify(released, out);
         true
     }
@@ -425,36 +577,66 @@ impl<'a> StderrTail<'a> {
             )
             .unwrap()
         });
+        /// `SpringLogFilter`'s own marker: `… 697 lines omitted (conditions report)`.
+        static SPRING_MARKER: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^… (\d+) lines? omitted \(([^)]*)\)$").unwrap());
+        /// A WARN log as `SpringLogFilter` rewrites it (ERROR lines are whitelisted anyway).
+        static WARN_LOG: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^WARN \S+:(?: |$)").unwrap());
+        /// `SpringLogFilter`'s dedup suffix: the line stands for N lines.
+        static REPEAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" \(×(\d+)\)$").unwrap());
         for l in lines {
             let t = l.trim();
             if t.is_empty() {
                 continue;
             }
+            if let Some(caps) = SPRING_MARKER.captures(t) {
+                for kind in caps[2].split(", ") {
+                    self.add_kind(kind);
+                }
+                self.omitted += caps[1].parse::<usize>().unwrap_or(1);
+                continue;
+            }
             let keep = has_whitelist_keyword(t)
                 || t.starts_with("Suppressed:")
                 || EXC_HEADER.is_match(t)
-                || FRAME_OR_MORE.is_match(t);
+                || FRAME_OR_MORE.is_match(t)
+                || WARN_LOG.is_match(t);
             if keep {
                 self.flush_gap(out);
                 out.push_str(&l);
                 out.push('\n');
             } else {
-                self.omitted += 1;
+                self.add_kind("stderr");
+                self.omitted += REPEAT
+                    .captures(t)
+                    .and_then(|c| c[1].parse().ok())
+                    .unwrap_or(1);
             }
         }
     }
 
+    fn add_kind(&mut self, kind: &str) {
+        if !self.kinds.iter().any(|k| k == kind) {
+            self.kinds.push(kind.to_string());
+        }
+    }
+
     fn flush_gap(&mut self, out: &mut String) {
-        match self.omitted {
-            0 => {}
-            1 => out.push_str("… 1 line omitted\n"),
-            n => out.push_str(&format!("… {n} lines omitted\n")),
+        if self.omitted > 0 {
+            let noun = if self.omitted == 1 { "line" } else { "lines" };
+            out.push_str(&format!(
+                "… {} {noun} omitted ({})\n",
+                self.omitted,
+                self.kinds.join(", ")
+            ));
         }
         self.omitted = 0;
+        self.kinds.clear();
     }
 
     fn finish(&mut self, out: &mut String) {
-        let released = self.folder.finish();
+        let released = self.spring.finish();
         self.classify(released, out);
         self.flush_gap(out);
     }
@@ -1023,8 +1205,9 @@ impl<'a> SurefireBlock<'a> {
         self.trail_rearm = None;
     }
 
-    /// Commit a `FailingClose` to `out`: writes `running`, then `lines` (stack
-    /// traces folded), then `close`. Enables `failure_trail` so the post-close
+    /// Commit a `FailingClose` to `out`: writes `running`, then `lines`
+    /// (Spring log compacted, stack traces folded — [`compact_block_into`]),
+    /// then `close`. Enables `failure_trail` so the post-close
     /// exception/user-frame trail is preserved.
     fn commit_failing(
         &mut self,
@@ -1037,7 +1220,7 @@ impl<'a> SurefireBlock<'a> {
             out.push_str(r);
             out.push('\n');
         }
-        fold_lines_into(lines, self.opts, self.daemon, out);
+        compact_block_into(lines, self.opts, self.daemon, out);
         out.push_str(close);
         out.push('\n');
         self.failure_trail = true;
@@ -1060,7 +1243,7 @@ impl<'a> SurefireBlock<'a> {
             out.push('\n');
         }
         let lines = std::mem::take(&mut self.block_lines);
-        fold_lines_into(&lines, self.opts, self.daemon, out);
+        compact_block_into(&lines, self.opts, self.daemon, out);
         self.in_block = false;
     }
 }
@@ -2094,6 +2277,111 @@ pub fn filter_quiet(raw: &str, daemon: bool, user_packages: &[String]) -> String
     out
 }
 
+// ── spring-boot:run filter (fork: G7) ────────────────────────────────────────
+
+/// `mvn spring-boot:run`: the application runs until it is stopped, so this
+/// streams. Maven's own `[LEVEL]` lines get the outside-block keep-list of the
+/// test filters (module banner, `Building`, `[ERROR]` without the help
+/// boilerplate, the `BUILD` footer and its times) plus deduplicated
+/// `[WARNING]`s; the rest of them — plugin banners, `[INFO]` chatter and
+/// separators — is dropped, as everywhere in this module. Every other line is
+/// the application's console and goes through [`SpringLogFilter`]: banner,
+/// INFO/DEBUG/TRACE logs and the condition report become counted markers,
+/// WARN/ERROR logs, `Started … in`, the port and `APPLICATION FAILED TO START`
+/// stay, stack traces fold, and lines it does not recognise (the
+/// application's own prints, javac continuations) pass through.
+///
+/// Before a kept Maven line the Spring filter releases what it holds, so its
+/// markers stay in place; it is then started afresh. mvnd's `[module] `
+/// prefix is cut before the Spring filter and put back on what it returns.
+struct SpringRunFilter<'a> {
+    opts: FoldOptions<'a>,
+    spring: SpringLogFilter<'a>,
+    daemon: bool,
+    /// mvnd prefix of the lines the Spring filter is holding.
+    prefix: String,
+    seen_warnings: HashSet<String>,
+    /// Nothing but blank lines would have been shown so far: drop them.
+    at_start: bool,
+}
+
+impl<'a> SpringRunFilter<'a> {
+    fn new(opts: FoldOptions<'a>, daemon: bool) -> Self {
+        Self {
+            opts,
+            spring: SpringLogFilter::new(opts),
+            daemon,
+            prefix: String::new(),
+            seen_warnings: HashSet::new(),
+            at_start: true,
+        }
+    }
+
+    /// Whether Maven's own line `core` is shown.
+    fn keep_maven_line(&mut self, core: &str) -> bool {
+        if let Some(payload) = core.strip_prefix("[WARNING] ") {
+            return self
+                .seen_warnings
+                .insert(FILE_COORD.replace_all(payload, "").to_string());
+        }
+        keep_outside_block(core, false)
+    }
+
+    /// Release what the Spring filter holds and start a fresh one.
+    fn release(&mut self, out: &mut String) {
+        let mut spring = std::mem::replace(&mut self.spring, SpringLogFilter::new(self.opts));
+        let lines = spring.finish();
+        self.emit(lines, out);
+    }
+
+    fn emit(&mut self, lines: Vec<String>, out: &mut String) {
+        for l in lines {
+            if self.at_start && l.trim().is_empty() {
+                continue;
+            }
+            self.at_start = false;
+            out.push_str(&self.prefix);
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+
+    fn feed(&mut self, line: &str) -> String {
+        let mut out = String::new();
+        let core = strip_module_tag(line, self.daemon);
+        if lane_rest_level(core).is_some() {
+            if self.keep_maven_line(core) {
+                self.release(&mut out);
+                self.at_start = false;
+                out.push_str(line);
+                out.push('\n');
+            }
+            return out;
+        }
+        let prefix = module_prefix(line, self.daemon);
+        if prefix != self.prefix {
+            self.release(&mut out);
+            self.prefix = prefix.to_string();
+        }
+        let lines = self.spring.feed_line(core);
+        self.emit(lines, &mut out);
+        out
+    }
+}
+
+impl StreamFilter for SpringRunFilter<'_> {
+    fn feed_line(&mut self, line: &str) -> Option<String> {
+        let out = self.feed(line);
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn flush(&mut self) -> String {
+        let mut out = String::new();
+        self.release(&mut out);
+        out
+    }
+}
+
 // ── Wrapper detection ───────────────────────────────────────────────────────
 
 /// Maven Daemon (`mvnd`) has no project-local wrapper of its own, so it is
@@ -2202,6 +2490,18 @@ fn run_tool(args: &[String], daemon: bool, verbose: u8) -> Result<i32> {
                 &args_display,
                 move |raw: &str| filter_package(raw, daemon, &pkgs),
                 RunOptions::with_tee("mvn_package").always_recall(),
+            )
+        }
+        // Streamed: the application may run until it is stopped, so its log must not wait
+        // for the process to exit.
+        MvnRoute::SpringRun => {
+            let pkgs = user_packages();
+            runner::run_streamed(
+                new_mvn_command(args, daemon),
+                tool,
+                &args_display,
+                Box::new(SpringRunFilter::new(fold_options(&pkgs), daemon)),
+                RunOptions::with_tee("mvn_spring_run").always_recall(),
             )
         }
     }
@@ -6254,8 +6554,9 @@ java.lang.NullPointerException: Cannot invoke \"String.toUpperCase()\" because \
 
     /// G13: the runner puts the forked JVM's stderr (Spring's CONDITIONS
     /// EVALUATION REPORT) after `BUILD FAILURE`. Upstream dropped it without a
-    /// trace; now its whitelist lines stay in place and every other run of
-    /// lines becomes a counted marker.
+    /// trace; the tail then kept the report's two whitelist lines (3M), and now
+    /// (4M) the Spring filter recognises the report, so the whole of it is one
+    /// counted marker in place.
     #[test]
     fn lab_stderr_after_footer_is_never_silently_dropped() {
         let raw = lab_runner_order("mvn_test_startup_fail_raw.txt");
@@ -6265,22 +6566,14 @@ java.lang.NullPointerException: Cannot invoke \"String.toUpperCase()\" because \
             .skip_while(|l| !l.starts_with("[ERROR] Failed to execute goal"))
             .skip(1)
             .collect();
-        assert_eq!(
-            tail,
-            [
-                "… 480 lines omitted",
-                "   PersistenceExceptionTranslationAutoConfiguration:",
-                "… 1 line omitted",
-                "         - @ConditionalOnClass did not find required class \
-                 'org.springframework.dao.annotation.PersistenceExceptionTranslationPostProcessor' \
-                 (OnClassCondition)",
-                "… 212 lines omitted",
-            ]
-        );
-        // A successful run's stderr (JVM agent warnings) gets the same marker.
+        assert_eq!(tail, ["… 695 lines omitted (conditions report)"]);
+        // A successful run's stderr (JVM agent warnings) gets the same kind of marker.
         let pass = filter_surefire(&lab_runner_order("mvn_test_pass_raw.txt"), false, &lab());
         assert!(
-            pass.ends_with("[INFO] Finished at: 2026-11-20T22:07:50+08:00\n… 6 lines omitted\n")
+            pass.ends_with(
+                "[INFO] Finished at: 2026-11-20T22:07:50+08:00\n… 6 lines omitted (stderr)\n"
+            ),
+            "{pass}"
         );
     }
 
@@ -6304,11 +6597,11 @@ java.lang.NullPointerException: Cannot invoke \"String.toUpperCase()\" because \
         let expected = "[INFO] Scanning for projects...\n\
                         [INFO] BUILD SUCCESS\n\
                         [INFO] Total time:  1.0 s\n\
-                        … 2 lines omitted\n\
+                        … 2 lines omitted (stderr)\n\
                         Exception in thread \"Thread-3\" java.lang.IllegalStateException: shutdown hook failed\n\
                         \tat com.example.lab.Hooks.run(Hooks.java:9)\n\
                         \t… 2 frames omitted (jdk)\n\
-                        … 1 line omitted\n";
+                        … 1 line omitted (stderr)\n";
         for filter in [filter_surefire, filter_package] {
             assert_eq!(filter(i, false, &lab()), expected);
         }
@@ -6353,6 +6646,325 @@ java.lang.NullPointerException: Cannot invoke \"String.toUpperCase()\" because \
         // Plain `mvn` never strips: the same tagged lines are not frames there.
         let o = filter_quiet(&tagged, false, &s(["com.example.a"]));
         assert!(!o.contains("frames omitted"), "got:\n{o}");
+    }
+
+    // ── Spring Boot (WP-4M: G4, G7) ──────────────────────────────────────────
+
+    /// Golden (runner order, user mode): a `@SpringBootTest` + MockMvc class
+    /// whose assertion fails. Banner and INFO logs become a marker, `Started …
+    /// in` stays, the MockMvc `print()` dump becomes one marker; the failure
+    /// trail is unchanged.
+    #[test]
+    fn lab_springboot_fail_mockmvc_block_golden() {
+        let raw = lab_runner_order("mvn_test_springboot_fail_raw.txt");
+        let out = filter_surefire(&raw, false, &lab());
+        let block: String = out
+            .lines()
+            .skip_while(|l| {
+                !l.ends_with("Running com.example.lab.fail.context.GreetingRegressionTest")
+            })
+            .take_while(|l| !l.starts_with("[INFO] Results:"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let expected = "\
+[INFO] Running com.example.lab.fail.context.GreetingRegressionTest
+
+… 12 lines omitted (banner, INFO)
+INFO c.e.l.f.context.GreetingRegressionTest: Started GreetingRegressionTest in 0.438 seconds (process running for 1.858)
+
+… 30 lines omitted (MockMvc print)
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 1.007 s <<< FAILURE! -- in com.example.lab.fail.context.GreetingRegressionTest
+[ERROR] com.example.lab.fail.context.GreetingRegressionTest.greetingIsInformal -- Time elapsed: 0.546 s <<< FAILURE!
+java.lang.AssertionError: Response content expected:<Hi, Lab> but was:<Hello, Lab>
+\tat org.springframework.test.util.AssertionErrors.fail(AssertionErrors.java:61)
+\t… 3 frames omitted (spring)
+\tat com.example.lab.fail.context.GreetingRegressionTest.greetingIsInformal(GreetingRegressionTest.java:23)
+\t… 3 frames omitted (jdk)
+
+";
+        assert_eq!(block, expected);
+    }
+
+    /// G4 on the context-failure class: no banner or INFO line survives, the
+    /// WARN/ERROR logs are rewritten, every copy of the chain still reaches the
+    /// root cause, and the stderr condition report is one marker.
+    #[test]
+    fn lab_springboot_fail_context_block_drops_spring_noise() {
+        let raw = lab_runner_order("mvn_test_springboot_fail_raw.txt");
+        let out = filter_surefire(&raw, false, &lab());
+        assert!(!out.contains(":: Spring Boot ::"), "{out}");
+        assert!(!out.contains(" INFO 18460 --- "), "{out}");
+        assert!(out.contains("\n… 9 lines omitted (banner, INFO)\nWARN o.s.w.c.s.GenericWebApplicationContext: Exception encountered during context initialization"));
+        assert!(out.contains(
+            "\n… 2 lines omitted (INFO)\nERROR o.s.boot.SpringApplication: Application run failed\n"
+        ));
+        assert_eq!(
+            out.matches("Caused by: com.example.lab.broken.LabConfigException")
+                .count(),
+            3
+        );
+        assert!(out.ends_with(
+            "There are test failures.\n… 701 lines omitted (conditions report, stderr)\n"
+        ));
+    }
+
+    /// G5 for Maven tests: `APPLICATION FAILED TO START` through the `Action:`
+    /// paragraph stays verbatim inside the failing block.
+    #[test]
+    fn lab_startup_fail_keeps_failure_analysis_whole() {
+        let raw = lab_runner_order("mvn_test_startup_fail_raw.txt");
+        let out = filter_surefire(&raw, false, &lab());
+        assert!(out.contains(
+            "ERROR o.s.b.d.LoggingFailureAnalysisReporter:\n\n***************************\n\
+             APPLICATION FAILED TO START\n***************************\n\nDescription:\n\n\
+             Parameter 0 of constructor in com.example.lab.broken.ReportScheduler required a bean \
+             of type 'com.example.lab.broken.ReportSink' that could not be found.\n\n\nAction:\n\n\
+             Consider defining a bean of type 'com.example.lab.broken.ReportSink' in your configuration.\n"
+        ), "{out}");
+    }
+
+    /// In the captured `2>&1` order the 956-line report sits inside the failing
+    /// block, which 3M kept whole (16% savings); the Spring filter now folds it
+    /// there too.
+    #[test]
+    fn lab_interleaved_report_inside_block_is_one_marker() {
+        let raw = lab_fixture("mvn_test_springboot_fail_raw.txt");
+        let out = filter_surefire(&raw, false, &lab());
+        assert!(
+            out.contains("… 697 lines omitted (conditions report, INFO)\n"),
+            "{out}"
+        );
+        assert!(!out.contains("PersistenceExceptionTranslationAutoConfiguration"));
+        let s = savings(&raw, &out);
+        assert!(s >= 70.0, "{s:.1}%");
+    }
+
+    #[test]
+    fn mockmvc_dump_collapses_into_one_marker() {
+        let i = [
+            "before",
+            "",
+            "MockHttpServletRequest:",
+            "      HTTP Method = GET",
+            "      Request URI = /x",
+            "",
+            "Resolved Exception:",
+            "             Type = null",
+            "",
+            "MockHttpServletResponse:",
+            "           Status = 200",
+            "after",
+        ];
+        assert_eq!(
+            collapse_mockmvc_print(i.into_iter()),
+            ["before", "", "… 7 lines omitted (MockMvc print)", "after"]
+        );
+    }
+
+    /// A server-side exception the assertion cannot show keeps its header and
+    /// type; the dump around it still collapses, each run at its position.
+    #[test]
+    fn mockmvc_dump_keeps_a_resolved_exception() {
+        let i = [
+            "  MockHttpServletRequest:",
+            "      HTTP Method = GET",
+            "  Resolved Exception:",
+            "             Type = java.lang.IllegalStateException",
+            "  ModelAndView:",
+            "        View name = null",
+            "",
+            "plain output",
+        ];
+        assert_eq!(
+            collapse_mockmvc_print(i.into_iter()),
+            [
+                "  … 2 lines omitted (MockMvc print)",
+                "  Resolved Exception:",
+                "             Type = java.lang.IllegalStateException",
+                "  … 2 lines omitted (MockMvc print)",
+                "",
+                "plain output",
+            ]
+        );
+    }
+
+    /// mvnd: the forked JVM's lines in a failing block carry the module
+    /// prefix; the Spring filter sees them without it and every line it
+    /// returns gets it back.
+    #[test]
+    fn mvnd_prefixed_block_compacts_spring_log_and_keeps_prefix() {
+        let block = [
+            "[child-a] 2026-11-20T22:08:03.898+08:00  INFO 1 --- [lab] [main] c.e.Foo : Starting",
+            "[child-a] 2026-11-20T22:08:03.899+08:00  INFO 1 --- [lab] [main] c.e.Foo : Profile",
+            "[child-a] 2026-11-20T22:08:04.462+08:00  WARN 1 --- [lab] [main] c.e.Foo : careful",
+            "[child-a] test says hi",
+        ];
+        let mut out = String::new();
+        compact_block_into(&block, fold_options(&[]), true, &mut out);
+        assert_eq!(
+            out,
+            "[child-a] … 2 lines omitted (INFO)\n\
+             [child-a] WARN c.e.Foo: careful\n\
+             [child-a] test says hi\n"
+        );
+        // Plain `mvn` never strips: the bracketed lines are not Spring log lines there.
+        let mut out = String::new();
+        compact_block_into(&block, fold_options(&[]), false, &mut out);
+        assert_eq!(out, block.map(|l| format!("{l}\n")).concat());
+    }
+
+    #[test]
+    fn spring_boot_run_routes_to_the_spring_filter() {
+        for args in [
+            &["spring-boot:run"][..],
+            &["clean", "spring-boot:run"],
+            &["spring-boot:test-run"],
+            &["-Dspring-boot.run.profiles=dev", "spring-boot:run"],
+            &["-pl", "app", "spring-boot:run"],
+            &["org.springframework.boot:spring-boot-maven-plugin:run"],
+            &["org.springframework.boot:spring-boot-maven-plugin:3.5.16:run"],
+        ] {
+            assert_eq!(
+                route(&s(args.iter().copied())),
+                MvnRoute::SpringRun,
+                "{args:?}"
+            );
+        }
+        assert_eq!(route(&s(["-X", "spring-boot:run"])), MvnRoute::Raw);
+        for args in [
+            &["spring-boot:build-image"][..],
+            &["spring-boot:run", "clean"],
+            &["foo:run"],
+            &["exec:java"],
+        ] {
+            assert_eq!(
+                route(&s(args.iter().copied())),
+                MvnRoute::Filtered(MvnPhase::Passthrough),
+                "{args:?}"
+            );
+        }
+    }
+
+    fn spring_run(raw: &str, daemon: bool, pkgs: &[String]) -> String {
+        let mut f = SpringRunFilter::new(fold_options(pkgs), daemon);
+        let mut out = String::new();
+        for l in raw.lines() {
+            out.push_str(&f.feed_line(l).unwrap_or_default());
+        }
+        out.push_str(&f.flush());
+        out
+    }
+
+    /// Golden (G7): the application started and stopped by itself.
+    #[test]
+    fn lab_spring_boot_run_ok_golden() {
+        let raw = lab_fixture("mvn_spring_boot_run_ok_raw.txt");
+        let expected = "\
+[INFO] Scanning for projects...
+[INFO] --------------------------< com.example:lab >---------------------------
+[INFO] Building lab 0.0.1-SNAPSHOT
+
+… 14 lines omitted (banner, INFO)
+INFO o.s.b.w.embedded.tomcat.TomcatWebServer: Tomcat started on port 59016 (http) with context path '/'
+INFO com.example.lab.LabApplication: Started LabApplication in 0.869 seconds (process running for 1.015)
+WARN com.example.lab.startup.OneShotRunner: lab: oneshot profile active, shutting down after startup
+… 2 lines omitted (INFO)
+[INFO] BUILD SUCCESS
+[INFO] Total time:  3.492 s
+[INFO] Finished at: 2026-11-20T22:08:31+08:00
+";
+        assert_eq!(spring_run(&raw, false, &lab()), expected);
+    }
+
+    /// Golden (G7, G5): a startup failure keeps the failure analysis whole and
+    /// Maven's `Failed to execute goal`, without the help boilerplate.
+    #[test]
+    fn lab_spring_boot_run_fail_golden() {
+        let raw = lab_fixture("mvn_spring_boot_run_fail_raw.txt");
+        let expected = "\
+[INFO] Scanning for projects...
+[INFO] --------------------------< com.example:lab >---------------------------
+[INFO] Building lab 0.0.1-SNAPSHOT
+
+… 14 lines omitted (banner, INFO)
+WARN ConfigServletWebServerApplicationContext: Exception encountered during context initialization - cancelling refresh attempt: org.springframework.beans.factory.UnsatisfiedDependencyException: Error creating bean with name 'reportScheduler' defined in file [D:\\Project\\Proposals\\java-fixture-lab\\target\\classes\\com\\example\\lab\\broken\\ReportScheduler.class]: Unsatisfied dependency expressed through constructor parameter 0: No qualifying bean of type 'com.example.lab.broken.ReportSink' available: expected at least 1 bean which qualifies as autowire candidate. Dependency annotations: {}
+… 3 lines omitted (INFO)
+ERROR o.s.b.d.LoggingFailureAnalysisReporter:
+
+***************************
+APPLICATION FAILED TO START
+***************************
+
+Description:
+
+Parameter 0 of constructor in com.example.lab.broken.ReportScheduler required a bean of type 'com.example.lab.broken.ReportSink' that could not be found.
+
+
+Action:
+
+Consider defining a bean of type 'com.example.lab.broken.ReportSink' in your configuration.
+
+[ERROR] BUILD FAILURE
+[INFO] Total time:  2.112 s
+[INFO] Finished at: 2026-11-20T22:08:34+08:00
+[ERROR] Failed to execute goal org.springframework.boot:spring-boot-maven-plugin:3.5.16:run (default-cli) on project lab: Process terminated with exit code: 1 -> [Help 1]
+";
+        assert_eq!(spring_run(&raw, false, &lab()), expected);
+    }
+
+    /// Property test for `spring-boot:run` (proposal §6): both fixtures, user
+    /// and conservative mode, `mvn` and `mvnd`, pass the invariant checker and
+    /// save ≥ 20%. Streaming feeds lines as they arrive, which is the captured
+    /// (`2>&1`) order.
+    #[test]
+    fn lab_spring_boot_run_passes_invariants_and_saves_20_percent() {
+        use crate::cmds::jvm::invariants::assert_invariants;
+        for name in [
+            "mvn_spring_boot_run_ok_raw.txt",
+            "mvn_spring_boot_run_fail_raw.txt",
+        ] {
+            let raw = lab_fixture(name);
+            for pkgs in [lab(), Vec::new()] {
+                for daemon in [false, true] {
+                    let out = spring_run(&raw, daemon, &pkgs);
+                    let result = std::panic::catch_unwind(|| assert_invariants(&raw, &out));
+                    assert!(result.is_ok(), "{name} (daemon {daemon}, {pkgs:?})");
+                    let s = savings(&raw, &out);
+                    assert!(s >= 20.0, "{name}: {s:.1}% savings");
+                }
+            }
+        }
+    }
+
+    /// The application's stack trace folds, compile diagnostics and their
+    /// continuations stay, repeated warnings show once, and under mvnd the
+    /// module prefix comes back on everything the Spring filter returns.
+    #[test]
+    fn spring_run_keeps_diagnostics_and_module_prefix() {
+        let i = "[INFO] --- compiler:3.14.1:compile (default-compile) @ app ---\n\
+                 [WARNING] /src/A.java:[3,1] deprecated API\n\
+                 [WARNING] /src/B.java:[9,1] deprecated API\n\
+                 [ERROR] /src/C.java:[5,9] cannot find symbol\n\
+                 \x20 symbol:   class Foo\n\
+                 java.lang.IllegalStateException: boom\n\
+                 \tat org.springframework.a.A.a(A.java:1)\n\
+                 \tat org.springframework.a.A.b(A.java:2)\n\
+                 \tat org.springframework.a.A.c(A.java:3)\n\
+                 \tat com.example.app.Main.main(Main.java:9)\n\
+                 [INFO] BUILD FAILURE\n";
+        let expected = "[WARNING] /src/A.java:[3,1] deprecated API\n\
+                        [ERROR] /src/C.java:[5,9] cannot find symbol\n\
+                        \x20 symbol:   class Foo\n\
+                        java.lang.IllegalStateException: boom\n\
+                        \tat org.springframework.a.A.a(A.java:1)\n\
+                        \t… 2 frames omitted (spring)\n\
+                        \tat com.example.app.Main.main(Main.java:9)\n\
+                        [INFO] BUILD FAILURE\n";
+        let pkgs = s(["com.example.app"]);
+        assert_eq!(spring_run(i, false, &pkgs), expected);
+        let tagged: String = i.lines().map(|l| format!("[app] {l}\n")).collect();
+        let expected_tagged: String = expected.lines().map(|l| format!("[app] {l}\n")).collect();
+        assert_eq!(spring_run(&tagged, true, &pkgs), expected_tagged);
     }
 
     /// User packages decide what folds: a third-party frame the folder does
