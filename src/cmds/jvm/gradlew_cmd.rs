@@ -1,5 +1,6 @@
 use super::project_info::{UserPackages, detect_user_packages};
-use super::stack_trace::{FoldOptions, StackTraceFolder, fold_all};
+use super::spring_log::{SpringLogFilter, filter_spring_log};
+use super::stack_trace::{FoldOptions, StackTraceFolder};
 use crate::core::arg_tokenizer::{
     DashDashRole, Dialect, Token, TokenKind, ValueSpec, before_dashdash, tokenize_grammar,
 };
@@ -23,6 +24,12 @@ static BUILD_STATUS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^BUILD (SUCCESSFUL|FAILED)").unwrap());
 static ACTIONABLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d+ actionable tasks?").unwrap());
+static DAEMON_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(Starting a Gradle Daemon|Daemon will be stopped|Reusing configuration cache|Calculating task graph|> Configure project|Deprecated Gradle features|You can use|For more on this|Configuration cache entry)"
+    )
+    .unwrap()
+});
 
 /// Lines with these words must never vanish silently (proposal §5 rule 3): a filter keeps
 /// them, or replaces them with a counted omission marker in place.
@@ -69,6 +76,8 @@ enum GradlewTask {
     ConnectedTest,
     Lint,
     Dependencies,
+    /// `bootRun` / `bootTestRun`: a Spring Boot application's console output (G7).
+    BootRun,
     Other,
 }
 
@@ -162,7 +171,11 @@ fn detect_task(args: &[String]) -> GradlewTask {
         .rfind(|t| t != "clean")
         .unwrap_or_default();
 
-    if task.contains("connected") {
+    // Before the `test` check: `bootTestRun` runs the application, not the tests.
+    let task_name = task.rsplit(':').next().unwrap_or_default();
+    if matches!(task_name, "bootrun" | "boottestrun") {
+        GradlewTask::BootRun
+    } else if task.contains("connected") {
         GradlewTask::ConnectedTest
     } else if task.contains("test") {
         GradlewTask::Test
@@ -300,6 +313,18 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
             filter_dependencies,
             RunOptions::with_tee("gradlew_deps").always_recall(),
         ),
+        // Streamed: the application may run until it is stopped, so its log must not wait
+        // for the process to exit.
+        GradlewTask::BootRun => {
+            let pkgs = user_packages();
+            runner::run_streamed(
+                cmd,
+                tool,
+                &args_display,
+                Box::new(BootRunFilter::new(fold_options(&pkgs))),
+                RunOptions::with_tee("gradlew_bootrun").always_recall(),
+            )
+        }
         GradlewTask::Other => {
             let osargs: Vec<OsString> = args.iter().map(OsString::from).collect();
             runner::run_passthrough(gradlew_binary(), &osargs, verbose)
@@ -307,15 +332,79 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     }
 }
 
+// ── bootRun filter (G7) ──────────────────────────────────────────────────────
+
+/// `bootRun` / `bootTestRun`: the application's console output goes through
+/// `SpringLogFilter`, which drops the banner, INFO/DEBUG/TRACE logs and the condition report
+/// behind counted markers, keeps WARN/ERROR logs, `Started … in`, the port and
+/// `APPLICATION FAILED TO START` whole, and folds stack traces. It keeps every line it does
+/// not recognise, so the application's own prints and Gradle's `FAILURE:` /
+/// `* What went wrong:` section and `BUILD …` lines pass through. Only Gradle's
+/// non-whitelisted chatter is dropped here, as build mode drops it: task lines, the
+/// `* Try:` hints, daemon and deprecation notes — each with the blank lines after it.
+struct BootRunFilter<'a> {
+    spring: SpringLogFilter<'a>,
+    /// After a dropped Gradle line: the blank lines that follow belong to it.
+    skip_blanks: bool,
+    /// Nothing but blank lines would have been shown so far: drop them.
+    at_start: bool,
+}
+
+impl<'a> BootRunFilter<'a> {
+    fn new(opts: FoldOptions<'a>) -> Self {
+        Self {
+            spring: SpringLogFilter::new(opts),
+            skip_blanks: false,
+            at_start: true,
+        }
+    }
+
+    fn is_gradle_chatter(line: &str) -> bool {
+        !has_whitelist_keyword(line)
+            && (TASK_LINE.is_match(line)
+                || TRY_SECTION.is_match(line)
+                || DAEMON_LINE.is_match(line)
+                || line.starts_with("[Incubating] "))
+    }
+
+    fn emit(&mut self, lines: Vec<String>) -> String {
+        let mut out = String::new();
+        for l in lines {
+            if self.at_start && l.trim().is_empty() {
+                continue;
+            }
+            self.at_start = false;
+            out.push_str(&l);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+impl StreamFilter for BootRunFilter<'_> {
+    fn feed_line(&mut self, line: &str) -> Option<String> {
+        if Self::is_gradle_chatter(line) {
+            self.skip_blanks = true;
+            return None;
+        }
+        if self.skip_blanks && line.trim().is_empty() {
+            return None;
+        }
+        self.skip_blanks = false;
+        let lines = self.spring.feed_line(line);
+        let out = self.emit(lines);
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn flush(&mut self) -> String {
+        let lines = self.spring.finish();
+        self.emit(lines)
+    }
+}
+
 // ── Build filter predicate ────────────────────────────────────────────────────
 
 fn filter_build_line(line: &str) -> bool {
-    static DAEMON_LINE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"^(Starting a Gradle Daemon|Daemon will be stopped|Reusing configuration cache|Calculating task graph|> Configure project|Deprecated Gradle features|You can use|For more on this|Configuration cache entry)"
-        )
-        .unwrap()
-    });
     static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*\d+%|^Downloading|^Configuring|^Resolving|^\[Incubating\]|^Wrote HTML report|^class \S+ could not|^\[android-")
                 .unwrap()
@@ -361,9 +450,10 @@ fn filter_build_line(line: &str) -> bool {
 //   in both the default format (`Type at File.java:20`) and `exceptionFormat full` (G1, G10).
 // - **Output block** (after `… STANDARD_OUT` / `STANDARD_ERROR`, from `showStandardStreams`):
 //   the test's own console output — for `@SpringBootTest` the banner, the INFO log and the
-//   condition report. Whitelisted lines, exceptions (folded) and Spring's
-//   `APPLICATION FAILED TO START` report are kept; every other run of lines becomes a counted
-//   `… N lines omitted` marker in place, never a silent gap.
+//   condition report. It goes through `SpringLogFilter` (G4), then WARN/ERROR logs,
+//   whitelisted lines, exceptions (folded) and Spring's `APPLICATION FAILED TO START` report
+//   are kept; every other run of lines becomes a counted `… N lines omitted (kinds)` marker
+//   in place, never a silent gap. See `compact_test_output`.
 //
 // Everything outside a block is build output: see `GradleOutputFilter::feed_outer`.
 //
@@ -600,7 +690,15 @@ fn filter_test(output: &str, user_packages: &[String]) -> String {
 }
 
 /// Compacts one `STANDARD_OUT` / `STANDARD_ERROR` block (see the section comment above).
-/// A block with nothing worth keeping collapses into one marker that names the header.
+///
+/// Two passes. [`filter_spring_log`] first: it drops the banner, INFO/DEBUG/TRACE logs and
+/// the condition report behind counted markers, rewrites WARN/ERROR logs to
+/// `LEVEL logger: message`, folds stack traces and merges repeated lines. Then everything
+/// it kept that is still not worth showing for a test (the `Started … in` INFO, Mockito and
+/// JVM agent notices, a MockMvc `print()` dump, the test's own prints) joins the omitted run:
+/// each run becomes one `… N lines omitted (kinds)` marker, `output` naming the lines this
+/// second pass dropped. A block with nothing worth keeping collapses into one marker that
+/// names the header.
 fn compact_test_output(header: &str, lines: &[String], opts: FoldOptions) -> Vec<String> {
     static EXC_HEADER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -612,40 +710,131 @@ fn compact_test_output(header: &str, lines: &[String], opts: FoldOptions) -> Vec
         Regex::new(r"^(?:at \S+\(.*\)|\.\.\. \d+ (?:more|common frames omitted)|… \d+ frames omitted \(.*\))")
             .unwrap()
     });
+    /// `SpringLogFilter`'s own marker: `… 12 lines omitted (banner, INFO)`.
+    static SPRING_MARKER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^… (\d+) lines? omitted \(([^)]*)\)$").unwrap());
+    /// A WARN log as `SpringLogFilter` rewrites it (ERROR lines are whitelisted anyway).
+    static WARN_LOG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^WARN \S+:(?: |$)").unwrap());
+    /// `SpringLogFilter`'s dedup suffix: the line stands for N lines.
+    static REPEAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" \(×(\d+)\)$").unwrap());
+    /// A `key = value` line of a MockMvc `print()` dump.
+    static MOCKMVC_FIELD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z ]* = ").unwrap());
+    const MOCKMVC_SECTIONS: &[&str] = &[
+        "MockHttpServletRequest:",
+        "Handler:",
+        "Async:",
+        "Resolved Exception:",
+        "ModelAndView:",
+        "FlashMap:",
+        "MockHttpServletResponse:",
+    ];
+    const KIND_OUTPUT: &str = "output";
+    const KIND_MOCKMVC: &str = "MockMvc print";
 
-    fn marker(n: usize) -> String {
-        format!(
-            "    … {n} {} omitted",
-            if n == 1 { "line" } else { "lines" }
-        )
+    #[derive(Default)]
+    struct Run {
+        lines: usize,
+        kinds: Vec<String>,
+    }
+    impl Run {
+        fn add(&mut self, n: usize, kind: &str) {
+            self.lines += n;
+            if !self.kinds.iter().any(|k| k == kind) {
+                self.kinds.push(kind.to_string());
+            }
+        }
+        fn marker(&mut self) -> Option<String> {
+            let run = std::mem::take(self);
+            (run.lines > 0).then(|| {
+                let noun = if run.lines == 1 { "line" } else { "lines" };
+                format!(
+                    "    … {} {noun} omitted ({})",
+                    run.lines,
+                    run.kinds.join(", ")
+                )
+            })
+        }
     }
 
-    let folded = fold_all(&lines.join("\n"), &opts);
+    let filtered = filter_spring_log(&lines.join("\n"), &opts);
+    let filtered: Vec<&str> = filtered.lines().collect();
     let mut kept: Vec<String> = Vec::new();
-    let mut omitted = 0usize; // non-blank lines in the current run
+    let mut run = Run::default();
     let mut total_omitted = 0usize;
     let mut report = SpringFailureReport::default();
-    for line in folded.lines() {
+    // Inside a MockMvc dump: the indentation of its section headers.
+    let mut mockmvc: Option<usize> = None;
+    let mut keep_next_field = false;
+    for (i, line) in filtered.iter().copied().enumerate() {
         let t = line.trim();
         let in_report = report.feed(t);
         // Blank and `*****` lines carry nothing: neither kept nor counted.
         if t.is_empty() || t.chars().all(|c| c == '*') {
             continue;
         }
+
+        // A MockMvc `print()` dump (G4) collapses whole: the assertion message already
+        // says what differed, and the full output has the rest. Only a resolved exception
+        // that is not `null` stays, header and type.
+        let indent = leading_ws(line).len();
+        if mockmvc.is_none() && t == MOCKMVC_SECTIONS[0] {
+            mockmvc = Some(indent);
+        }
+        if let Some(base) = mockmvc {
+            let keep = if indent == base && MOCKMVC_SECTIONS.contains(&t) {
+                let next = filtered[i + 1..]
+                    .iter()
+                    .map(|l| l.trim())
+                    .find(|l| !l.is_empty());
+                keep_next_field = t == "Resolved Exception:"
+                    && next.is_some_and(|n| n.starts_with("Type = ") && n != "Type = null");
+                Some(keep_next_field)
+            } else if indent > base && MOCKMVC_FIELD.is_match(t) {
+                Some(std::mem::take(&mut keep_next_field))
+            } else {
+                mockmvc = None;
+                None
+            };
+            match keep {
+                Some(true) => {
+                    kept.extend(run.marker());
+                    kept.push(line.to_string());
+                    continue;
+                }
+                Some(false) => {
+                    run.add(1, KIND_MOCKMVC);
+                    total_omitted += 1;
+                    continue;
+                }
+                None => {}
+            }
+        }
+        if let Some(caps) = SPRING_MARKER.captures(t) {
+            let n: usize = caps[1].parse().unwrap_or(1);
+            for kind in caps[2].split(", ") {
+                run.add(0, kind);
+            }
+            run.lines += n;
+            total_omitted += n;
+            continue;
+        }
         let keep = in_report
             || has_whitelist_keyword(line)
             || t.starts_with("Suppressed:")
             || EXC_HEADER.is_match(t)
-            || FRAME_OR_MORE.is_match(t);
+            || FRAME_OR_MORE.is_match(t)
+            || WARN_LOG.is_match(t);
         if keep {
-            if omitted > 0 {
-                kept.push(marker(omitted));
-                omitted = 0;
-            }
+            kept.extend(run.marker());
             kept.push(line.to_string());
         } else {
-            omitted += 1;
-            total_omitted += 1;
+            let n = REPEAT
+                .captures(t)
+                .and_then(|c| c[1].parse().ok())
+                .unwrap_or(1);
+            run.add(n, KIND_OUTPUT);
+            total_omitted += n;
         }
     }
 
@@ -657,9 +846,7 @@ fn compact_test_output(header: &str, lines: &[String], opts: FoldOptions) -> Vec
             vec![format!("… {total_omitted} lines omitted ({header})")]
         };
     }
-    if omitted > 0 {
-        kept.push(marker(omitted));
-    }
+    kept.extend(run.marker());
     let mut out = vec![header.to_string()];
     out.extend(kept);
     out
@@ -2092,9 +2279,9 @@ BUILD FAILED in 1s";
             "\
 … 2 lines omitted (FooTest STANDARD_OUT)
 FooTest > bar() STANDARD_OUT
-    … 1 line omitted
-    2026-11-20T22:09:19.802+08:00 ERROR 1 --- [main] c.e.Foo : boom
-    … 2 lines omitted
+    … 1 line omitted (output)
+    ERROR c.e.Foo: boom
+    … 2 lines omitted (output)
 FooTest > bar() FAILED
     java.lang.AssertionError: nope
 BUILD FAILED in 1s"
@@ -2343,6 +2530,217 @@ BUILD SUCCESSFUL in 1s";
         baz.bar();
            ^
 1 warning
+
+BUILD SUCCESSFUL in 1s
+"
+        );
+    }
+
+    // ── Spring log in test output blocks (WP-4G, G4) ─────────────────────────
+
+    #[test]
+    fn test_output_block_spring_log_goes_through_spring_filter() {
+        let input = "\
+FooTest STANDARD_OUT
+    2026-11-20T22:09:19.276+08:00  INFO 1 --- [lab] [main] c.e.Foo : Starting FooTest
+    2026-11-20T22:09:19.300+08:00  WARN 1 --- [lab] [main] c.e.Foo : cache disabled
+    my own debug print
+    2026-11-20T22:09:19.310+08:00  INFO 1 --- [lab] [main] c.e.Foo : Started FooTest in 0.2 seconds
+    2026-11-20T22:09:19.320+08:00  WARN 1 --- [lab] [main] c.e.Bar : slow
+    2026-11-20T22:09:19.330+08:00  WARN 1 --- [lab] [main] c.e.Bar : slow
+
+FooTest > bar() PASSED";
+        assert_eq!(
+            filter_test(input, &[]),
+            "\
+FooTest STANDARD_OUT
+    … 1 line omitted (INFO)
+    WARN c.e.Foo: cache disabled
+    … 2 lines omitted (output)
+    WARN c.e.Bar: slow (×2)"
+        );
+    }
+
+    #[test]
+    fn test_output_block_condition_report_collapses() {
+        // 3G kept `PersistenceExceptionTranslationAutoConfiguration:` and the line after it
+        // as whitelisted lines; the condition report is now one counted marker.
+        let raw = runner_order(&lab_fixture(
+            "gradlew_test_startup_fail_testlogging_raw.txt",
+        ));
+        let out = filter_test(&raw, &lab());
+        assert!(!out.contains("PersistenceExceptionTranslation"), "{out}");
+        assert!(out.contains("\n… 695 lines omitted (MissingBeanStartupTest STANDARD_ERROR)\n"));
+        assert!(out.contains("\n    WARN o.s.w.c.s.GenericWebApplicationContext: Exception encountered during context initialization - cancelling refresh attempt: org.springframework.beans.factory.UnsatisfiedDependencyException: "));
+        assert!(!out.contains(" INFO "), "{out}");
+    }
+
+    #[test]
+    fn test_output_block_mockmvc_print_collapses() {
+        let raw = runner_order(&lab_fixture(
+            "gradlew_test_springboot_fail_testlogging_raw.txt",
+        ));
+        let out = filter_test(&raw, &lab());
+        assert!(
+            out.contains(
+                "… 30 lines omitted (GreetingRegressionTest > greetingIsInformal() STANDARD_OUT)\nGreetingRegressionTest > greetingIsInformal() FAILED\n    java.lang.AssertionError: Response content expected:<Hi, Lab> but was:<Hello, Lab>\n"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn test_output_block_mockmvc_keeps_resolved_exception() {
+        let input = "\
+FooTest > bar() STANDARD_OUT
+
+    MockHttpServletRequest:
+          HTTP Method = GET
+          Request URI = /orders/7
+
+    Resolved Exception:
+                 Type = com.example.lab.order.OrderNotFoundException
+
+    MockHttpServletResponse:
+               Status = 404
+        Error message = null
+    after the dump
+
+FooTest > bar() FAILED
+    java.lang.AssertionError: Status expected:<200> but was:<404>";
+        assert_eq!(
+            filter_test(input, &[]),
+            "\
+FooTest > bar() STANDARD_OUT
+    … 3 lines omitted (MockMvc print)
+    Resolved Exception:
+                 Type = com.example.lab.order.OrderNotFoundException
+    … 4 lines omitted (MockMvc print, output)
+FooTest > bar() FAILED
+    java.lang.AssertionError: Status expected:<200> but was:<404>"
+        );
+    }
+
+    // ── bootRun (WP-4G, G7) ──────────────────────────────────────────────────
+
+    #[test]
+    fn test_detect_boot_run() {
+        for args in [
+            "bootRun",
+            "clean bootRun",
+            ":app:bootRun",
+            "bootTestRun",
+            "bootRun --args=--spring.profiles.active=oneshot",
+            "bootRun --args --spring.profiles.active=oneshot",
+        ] {
+            assert_eq!(detect_task(&argv(args)), GradlewTask::BootRun, "{args}");
+        }
+        assert_eq!(detect_task(&argv("bootJar")), GradlewTask::Other);
+    }
+
+    /// bootRun as the runner drives it: one `feed_line` per line, then `flush`.
+    fn filter_boot_run(input: &str, pkgs: &[String]) -> String {
+        let mut f = BootRunFilter::new(fold_options(pkgs));
+        let mut out: String = input.lines().filter_map(|l| f.feed_line(l)).collect();
+        out.push_str(&f.flush());
+        out
+    }
+
+    const BOOT_RUN_FIXTURES: &[&str] =
+        &["gradlew_bootrun_ok_raw.txt", "gradlew_bootrun_fail_raw.txt"];
+
+    #[test]
+    fn test_boot_run_fixtures_pass_invariants_and_save_20_percent() {
+        use crate::cmds::jvm::invariants::assert_invariants;
+        for name in BOOT_RUN_FIXTURES {
+            let interleaved = lab_fixture(name);
+            for raw in [runner_order(&interleaved), interleaved.clone()] {
+                for pkgs in [lab(), Vec::new()] {
+                    let out = filter_boot_run(&raw, &pkgs);
+                    let result = std::panic::catch_unwind(|| assert_invariants(&raw, &out));
+                    assert!(result.is_ok(), "{name} (user_packages {pkgs:?})");
+                    let pct = savings(&raw, &out);
+                    assert!(pct >= 20.0, "{name}: expected ≥20% savings, got {pct:.1}%");
+                }
+            }
+        }
+    }
+
+    // The streamed run sees the lines as they arrive, i.e. as captured with `2>&1`.
+    #[test]
+    fn test_golden_boot_run_ok() {
+        assert_eq!(
+            filter_boot_run(&lab_fixture("gradlew_bootrun_ok_raw.txt"), &lab()),
+            "\
+… 14 lines omitted (banner, INFO)
+INFO o.s.b.w.embedded.tomcat.TomcatWebServer: Tomcat started on port 52735 (http) with context path '/'
+INFO com.example.lab.LabApplication: Started LabApplication in 0.862 seconds (process running for 1.022)
+WARN com.example.lab.startup.OneShotRunner: lab: oneshot profile active, shutting down after startup
+… 2 lines omitted (INFO)
+BUILD SUCCESSFUL in 1s
+4 actionable tasks: 1 executed, 3 up-to-date
+"
+        );
+    }
+
+    #[test]
+    fn test_golden_boot_run_fail() {
+        assert_eq!(
+            filter_boot_run(&lab_fixture("gradlew_bootrun_fail_raw.txt"), &lab()),
+            "\
+… 14 lines omitted (banner, INFO)
+WARN ConfigServletWebServerApplicationContext: Exception encountered during context initialization - cancelling refresh attempt: org.springframework.beans.factory.UnsatisfiedDependencyException: Error creating bean with name 'reportScheduler' defined in file [D:\\Project\\Proposals\\java-fixture-lab\\build\\classes\\java\\main\\com\\example\\lab\\broken\\ReportScheduler.class]: Unsatisfied dependency expressed through constructor parameter 0: No qualifying bean of type 'com.example.lab.broken.ReportSink' available: expected at least 1 bean which qualifies as autowire candidate. Dependency annotations: {}
+… 3 lines omitted (INFO)
+ERROR o.s.b.d.LoggingFailureAnalysisReporter:
+
+***************************
+APPLICATION FAILED TO START
+***************************
+
+Description:
+
+Parameter 0 of constructor in com.example.lab.broken.ReportScheduler required a bean of type 'com.example.lab.broken.ReportSink' that could not be found.
+
+
+Action:
+
+Consider defining a bean of type 'com.example.lab.broken.ReportSink' in your configuration.
+
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':bootRun'.
+> Process 'command 'C:\\jdk\\eclipse21\\bin\\java.exe'' finished with non-zero exit value 1
+
+BUILD FAILED in 1s
+4 actionable tasks: 1 executed, 3 up-to-date
+"
+        );
+    }
+
+    #[test]
+    fn test_boot_run_drops_gradle_chatter_keeps_app_output() {
+        let input = "\
+Starting a Gradle Daemon (subsequent builds will be faster)
+> Task :compileJava UP-TO-DATE
+
+> Task :bootRun
+hello from main()
+2026-11-20T22:09:37.674+08:00 ERROR 1 --- [main] c.e.App : boom
+java.lang.IllegalStateException: boom
+\tat com.example.App.main(App.java:5)
+
+Deprecated Gradle features were used in this build, making it incompatible with Gradle 9.0.
+
+BUILD SUCCESSFUL in 1s";
+        assert_eq!(
+            filter_boot_run(input, &[]),
+            "\
+hello from main()
+ERROR c.e.App: boom
+java.lang.IllegalStateException: boom
+\tat com.example.App.main(App.java:5)
 
 BUILD SUCCESSFUL in 1s
 "

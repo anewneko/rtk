@@ -50,9 +50,6 @@
 //! - 行尾的 `\r`（Windows CRLF）在保留與改寫的行上都保留；新產生的標記沒有 `\r`。
 //! - `mvnd` 的 `[module] ` 前綴等由呼叫端剝除與加回（計畫第 5.1 節）。
 
-// 還沒有正式呼叫端；WP-4M／WP-4G 接入後移除。
-#![allow(dead_code)]
-
 use super::stack_trace::{FoldOptions, StackTraceFolder};
 use regex::Regex;
 use std::sync::LazyLock;
