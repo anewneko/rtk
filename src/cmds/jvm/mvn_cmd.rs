@@ -5,6 +5,7 @@
 //! capable of state-machine parsing (block collapse, continuation tracking,
 //! mode toggle) that TOML DSL cannot express.
 
+use super::mvn_deptree::{filter_dependency_tree, is_dependency_tree, keeps_whole_tree};
 use super::project_info::{UserPackages, detect_user_packages};
 use super::spring_log::{SpringLogFilter, filter_spring_log};
 use super::stack_trace::{FoldOptions, StackTraceFolder};
@@ -68,7 +69,7 @@ static CLOSE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Final BUILD footer.
-static BUILD_FOOT: LazyLock<Regex> =
+pub(super) static BUILD_FOOT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[(?:INFO|ERROR)\] BUILD (?:SUCCESS|FAILURE)$").unwrap());
 
 /// `[INFO] Results:` separator before the aggregate.
@@ -143,7 +144,7 @@ static REACTOR_SUMMARY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[INFO\] Reactor Summary for ").unwrap());
 
 /// Compile-error coordinate substring to strip when deduping warnings/errors.
-static FILE_COORD: LazyLock<Regex> =
+pub(super) static FILE_COORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/[^:]+\.java:\[\d+,\d+\]").unwrap());
 
 // ── Quiet-mode detection ────────────────────────────────────────────────────
@@ -200,7 +201,7 @@ fn mvn_takes_value(_kind: TokenKind, name: &str) -> Option<ValueSpec> {
     .then(ValueSpec::value)
 }
 
-fn mvn_tokens(args: &[String]) -> Vec<Token<'_>> {
+pub(super) fn mvn_tokens(args: &[String]) -> Vec<Token<'_>> {
     tokenize_grammar(args, &mvn_takes_value, MVN_DIALECT)
 }
 
@@ -260,6 +261,8 @@ enum MvnRoute {
     /// `spring-boot:run` / `spring-boot:test-run` (fork, G7): the application's
     /// console log through [`SpringRunFilter`].
     SpringRun,
+    /// `dependency:tree` (fork, G6): `mvn_deptree::filter_dependency_tree`.
+    DependencyTree,
 }
 
 /// `-X`/`-e` mean the user asked for the full output, so nothing is filtered.
@@ -293,6 +296,9 @@ fn route(args: &[String]) -> MvnRoute {
     if is_spring_run(args) {
         return MvnRoute::SpringRun;
     }
+    if is_dependency_tree(args) {
+        return MvnRoute::DependencyTree;
+    }
     let phase = detect_phase(args);
     if !matches!(phase, MvnPhase::Passthrough) && is_quiet(args) {
         return MvnRoute::Quiet;
@@ -309,7 +315,7 @@ const MAX_FRAMES_PER_SEGMENT: usize = 10;
 /// Folding options for the user packages of the project being built: frames in
 /// those packages are always kept; with none known, only frames of known
 /// frameworks fold (conservative mode). See `stack_trace.rs`.
-fn fold_options(user_packages: &[String]) -> FoldOptions<'_> {
+pub(super) fn fold_options(user_packages: &[String]) -> FoldOptions<'_> {
     FoldOptions {
         user_packages,
         max_frames_per_segment: MAX_FRAMES_PER_SEGMENT,
@@ -367,7 +373,7 @@ impl<'a> PrefixedFolder<'a> {
 // ── Spring Boot log inside failing blocks (fork: G4) ─────────────────────────
 
 /// mvnd's `[module] ` prefix of `line` (empty for plain `mvn`, see [`strip_module_tag`]).
-fn module_prefix(line: &str, daemon: bool) -> &str {
+pub(super) fn module_prefix(line: &str, daemon: bool) -> &str {
     &line[..line.len() - strip_module_tag(line, daemon).len()]
 }
 
@@ -496,7 +502,7 @@ fn collapse_mockmvc_print<'s>(lines: impl Iterator<Item = &'s str>) -> Vec<Strin
 
 /// Whitelist keywords (proposal §5.3): a line carrying one must not vanish
 /// silently.
-fn has_whitelist_keyword(line: &str) -> bool {
+pub(super) fn has_whitelist_keyword(line: &str) -> bool {
     [
         "ERROR",
         "FAILURE",
@@ -523,7 +529,7 @@ fn has_whitelist_keyword(line: &str) -> bool {
 /// `… N lines omitted (kinds)` marker at its position, `stderr` naming the
 /// lines dropped here. Blank lines carry nothing and are neither kept nor
 /// counted.
-struct StderrTail<'a> {
+pub(super) struct StderrTail<'a> {
     saw_footer: bool,
     after_footer: bool,
     spring: SpringLogFilter<'a>,
@@ -532,7 +538,7 @@ struct StderrTail<'a> {
 }
 
 impl<'a> StderrTail<'a> {
-    fn new(opts: FoldOptions<'a>) -> Self {
+    pub(super) fn new(opts: FoldOptions<'a>) -> Self {
         Self {
             saw_footer: false,
             after_footer: false,
@@ -545,7 +551,7 @@ impl<'a> StderrTail<'a> {
     /// Call first thing for every input line (`core` = its lane-stripped
     /// view). The tail starts with the line *after* the footer; the footer
     /// itself is Maven's.
-    fn observe(&mut self, core: &str) {
+    pub(super) fn observe(&mut self, core: &str) {
         self.after_footer = self.saw_footer;
         if BUILD_FOOT.is_match(core) {
             self.saw_footer = true;
@@ -555,7 +561,7 @@ impl<'a> StderrTail<'a> {
     /// Takes a line the keep-list dropped. Returns `false` (not taken) before
     /// the footer and for Maven's own `[LEVEL]` lines, which keep upstream's
     /// handling.
-    fn take(&mut self, line: &str, core: &str, out: &mut String) -> bool {
+    pub(super) fn take(&mut self, line: &str, core: &str, out: &mut String) -> bool {
         if !self.after_footer || lane_rest_level(core).is_some() {
             return false;
         }
@@ -635,7 +641,7 @@ impl<'a> StderrTail<'a> {
         self.kinds.clear();
     }
 
-    fn finish(&mut self, out: &mut String) {
+    pub(super) fn finish(&mut self, out: &mut String) {
         let released = self.spring.finish();
         self.classify(released, out);
         self.flush_gap(out);
@@ -658,7 +664,7 @@ const BOILER_PREFIXES: &[&str] = &[
 
 /// Post-failure help boilerplate, plus the bare `[ERROR]` divider lines Maven
 /// emits between boilerplate blocks (same drop rules as `filter_quiet`).
-fn is_boilerplate(line: &str) -> bool {
+pub(super) fn is_boilerplate(line: &str) -> bool {
     BOILER_PREFIXES.iter().any(|p| line.starts_with(p)) || line.trim_end() == "[ERROR]"
 }
 
@@ -791,7 +797,7 @@ fn is_log_level(tag: &str) -> bool {
 /// not just any `[...]` — both spellings must be recognized so
 /// `is_blank_separator`'s `[INFO]`-blank contract holds for a tagged lane
 /// regardless of whether the daemon's trailing space survived.
-fn lane_rest_level(rest: &str) -> Option<&str> {
+pub(super) fn lane_rest_level(rest: &str) -> Option<&str> {
     let rest = rest.strip_prefix('[')?;
     let level = match rest.find("] ") {
         Some(end) => &rest[..end],
@@ -884,7 +890,7 @@ fn is_per_test_subline(line: &str) -> bool {
 
 // ── English-footer guard ────────────────────────────────────────────────────
 
-fn has_english_footer(stripped: &str) -> bool {
+pub(super) fn has_english_footer(stripped: &str) -> bool {
     stripped.lines().any(|l| {
         let t = l.trim();
         t.ends_with(" BUILD SUCCESS") || t.ends_with(" BUILD FAILURE")
@@ -902,7 +908,7 @@ fn has_english_footer(stripped: &str) -> bool {
 ///
 /// Designed to be called **before** `keep_outside_block` so the `BUILD_FOOT`
 /// clears-flag side effect always runs regardless of `||` short-circuit.
-fn reactor_summary_keep(line: &str, in_reactor_summary: &mut bool) -> bool {
+pub(super) fn reactor_summary_keep(line: &str, in_reactor_summary: &mut bool) -> bool {
     if REACTOR_SUMMARY.is_match(line) {
         *in_reactor_summary = true;
         return true;
@@ -2160,7 +2166,7 @@ fn filter_package_with_cap(
 /// name from `[%thread] [%level]` logging, and only the daemon emits the
 /// former. Applying the heuristic to plain `mvn` would let ordinary test
 /// stdout be classified — and therefore dropped — as Maven's own boilerplate.
-fn strip_module_tag(line: &str, daemon: bool) -> &str {
+pub(super) fn strip_module_tag(line: &str, daemon: bool) -> &str {
     if !daemon {
         return line;
     }
@@ -2502,6 +2508,17 @@ fn run_tool(args: &[String], daemon: bool, verbose: u8) -> Result<i32> {
                 &args_display,
                 Box::new(SpringRunFilter::new(fold_options(&pkgs), daemon)),
                 RunOptions::with_tee("mvn_spring_run").always_recall(),
+            )
+        }
+        MvnRoute::DependencyTree => {
+            let pkgs = user_packages();
+            let keep_all = keeps_whole_tree(args);
+            runner::run_filtered(
+                new_mvn_command(args, daemon),
+                tool,
+                &args_display,
+                move |raw: &str| filter_dependency_tree(raw, daemon, keep_all, &pkgs),
+                RunOptions::with_tee("mvn_dependency_tree").always_recall(),
             )
         }
     }
@@ -6843,6 +6860,21 @@ java.lang.AssertionError: Response content expected:<Hi, Lab> but was:<Hello, La
                 "{args:?}"
             );
         }
+    }
+
+    /// Fork, G6: the goal spellings themselves are covered in `mvn_deptree.rs`.
+    #[test]
+    fn dependency_tree_routes_to_the_tree_filter() {
+        assert_eq!(route(&s(["dependency:tree"])), MvnRoute::DependencyTree);
+        assert_eq!(
+            route(&s(["-q", "dependency:tree", "-Dverbose"])),
+            MvnRoute::DependencyTree
+        );
+        assert_eq!(route(&s(["-X", "dependency:tree"])), MvnRoute::Raw);
+        assert_eq!(
+            route(&s(["dependency:list"])),
+            MvnRoute::Filtered(MvnPhase::Passthrough)
+        );
     }
 
     fn spring_run(raw: &str, daemon: bool, pkgs: &[String]) -> String {
