@@ -318,6 +318,9 @@ fn marker(frames: &[String], groups: &[Group]) -> String {
 ///
 /// 以 `\n` 切行，行尾的 `\r` 留在行內，所以 CRLF 輸入中原樣保留的行不變；
 /// 結尾換行與輸入一致。
+// 凍結介面（計畫第 5.1 節）。WP-4G 之後沒有正式呼叫端（Maven／Gradle／Spring 都用串流的
+// `StackTraceFolder`），只剩測試在用；保留給之後的處理器。
+#[allow(dead_code)]
 pub fn fold_all(text: &str, opts: &FoldOptions) -> String {
     if text.is_empty() {
         return String::new();
