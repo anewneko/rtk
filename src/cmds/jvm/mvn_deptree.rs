@@ -9,7 +9,7 @@
 //! | Line | Handling |
 //! |---|---|
 //! | `--- dependency:…:tree (…) @ module ---` banner | dropped; it opens a tree section |
-//! | root (`group:artifact:packaging:version`, first line after the banner) | kept |
+//! | other `[INFO]` lines inside the section: the root (`group:artifact:packaging:version`), a `-DoutputType` (dot, graphml, tgf) graph | kept verbatim; a blank `[INFO]`, `[INFO] ---` separator or the footer ends the section |
 //! | depth 1 (`+- ` / `\- ` with no `|  ` / `   ` before it) | kept |
 //! | deeper lines | dropped; each run becomes `{tree prefix}… N lines omitted (transitive)` at its place |
 //! | `omitted for conflict` (`-Dverbose`) and whitelist lines | kept, with every ancestor line up to depth 1 |
@@ -95,9 +95,7 @@ struct Deep {
 /// One module's tree.
 #[derive(Default)]
 struct Section {
-    /// The banner was seen and the root line has not come yet.
-    want_root: bool,
-    /// Inside the root + tree lines.
+    /// Between the banner and the end of the plugin's output.
     open: bool,
     /// Lines below the current depth-1 entry, resolved when it ends.
     deep: Vec<Deep>,
@@ -149,7 +147,6 @@ impl Section {
     fn close(&mut self, prefix: &str, out: &mut String) {
         self.flush(prefix, out);
         self.open = false;
-        self.want_root = false;
     }
 }
 
@@ -202,7 +199,6 @@ pub(super) fn filter_dependency_tree(
             if let Some(i) = idx {
                 let (p, s) = &mut sections[i];
                 s.close(p, &mut out);
-                s.want_root = true;
                 s.open = true;
                 continue;
             }
@@ -212,7 +208,6 @@ pub(super) fn filter_dependency_tree(
             if let Some(caps) = TREE_LINE.captures(core) {
                 let units = caps.get(1).map_or("", |m| m.as_str());
                 let depth = units.len() / 3 + 1;
-                s.want_root = false;
                 if depth == 1 {
                     s.flush(prefix, &mut out);
                     push_line(&mut out, line);
@@ -228,8 +223,8 @@ pub(super) fn filter_dependency_tree(
                 }
                 continue;
             }
-            if s.want_root && is_root_line(core) {
-                s.want_root = false;
+            if is_section_output(core) {
+                s.flush(prefix, &mut out);
                 push_line(&mut out, line);
                 continue;
             }
@@ -261,11 +256,15 @@ fn close_all(sections: &mut [(String, Section)], out: &mut String) {
     }
 }
 
-/// `[INFO] group:artifact:packaging:version` — one whitespace-free coordinate.
-fn is_root_line(core: &str) -> bool {
-    core.strip_prefix("[INFO] ")
-        .map(str::trim_end)
-        .is_some_and(|c| c.contains(':') && !c.is_empty() && !c.contains(char::is_whitespace))
+/// A non-tree `[INFO]` line the plugin printed inside its section: the root
+/// coordinate, or a whole graph under `-DoutputType=dot|graphml|tgf`. The
+/// section ends at a blank `[INFO]`, a `[INFO] ---` separator or banner, the
+/// footer, or any other level.
+fn is_section_output(core: &str) -> bool {
+    core.starts_with("[INFO] ")
+        && core.trim_end() != "[INFO]"
+        && !core.starts_with("[INFO] ---")
+        && !BUILD_FOOT.is_match(core)
 }
 
 /// Maven's `[LEVEL]` lines worth keeping around a tree.
@@ -477,6 +476,30 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("x1:") && !out.contains("y1:"), "{out}");
+    }
+
+    /// `-DoutputType=dot` prints a graph instead of a tree: none of it is a
+    /// tree line, and all of it is what the user asked for.
+    #[test]
+    fn non_tree_output_types_are_kept_verbatim() {
+        let raw = "\
+[INFO] Scanning for projects...
+[INFO] --- dependency:3.8.1:tree (default-cli) @ app ---
+[INFO] digraph \"com.example:app:jar:1.0\" {
+[INFO] \t\"com.example:app:jar:1.0\" -> \"a:a:jar:1:compile\" ;
+[INFO] \t\"a:a:jar:1:compile\" -> \"b:b:jar:1:compile\" ;
+[INFO]  }
+[INFO] ------------------------------------------------------------------------
+[INFO] BUILD SUCCESS
+";
+        let out = filter_dependency_tree(raw, false, false, &[]);
+        let graph: String = raw
+            .lines()
+            .skip(2)
+            .take(4)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(out, format!("{graph}[INFO] BUILD SUCCESS\n"));
     }
 
     #[test]
