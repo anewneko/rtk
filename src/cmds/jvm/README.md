@@ -4,7 +4,7 @@ Filters for JVM-based build tools.
 
 | Module           | Tool(s)                              | Modes                                                                                  |
 |------------------|--------------------------------------|----------------------------------------------------------------------------------------|
-| `gradlew_cmd.rs` | `./gradlew`, `gradlew.bat`, `gradle` | Build / Test / ConnectedTest / Lint / Dependencies — streaming line filter + passthrough |
+| `gradlew_cmd.rs` | `./gradlew`, `gradlew.bat`, `gradle` | Build / Test / ConnectedTest / Lint / Dependencies / BootRun — streaming line filter + passthrough |
 | `mvn_cmd.rs`     | `mvn`, `./mvnw`, `mvnw.cmd`, `mvnd`  | Test / Compile / Package / Passthrough — buffered single-pass filter per phase           |
 
 ## Maven (`mvn_cmd.rs`)
@@ -52,13 +52,14 @@ Fork changes:
 
 - **Argument parsing** — `detect_task` and `is_verbose` classify arguments with `tokenize_grammar` (`GRADLE_DIALECT` = `Posix` + `EndsGlobalOptions`, value-taking options in `gradle_takes_value`), so the values of `--tests`, `-x`, `-P`, `-D`, … are never mistaken for tasks (`build -x test` stays in build mode), and the short verbose flags `-s` / `-S` / `-i` / `-d` bypass filtering like their long forms. A value-taking task option missing from the table makes its value look like a task; the worst case is the `Other` passthrough.
 - **One filter for build and test** — `GradleOutputFilter` serves both modes (`build` runs tests, `test` compiles first). The indented block after a test event goes to `StackTraceFolder` (user packages from `detect_user_packages`, `max_frames_per_segment = 10`); whitelist lines outside blocks are always kept.
-- **`STANDARD_OUT` / `STANDARD_ERROR` blocks** (testLogging) — whitelist lines, exceptions and the `APPLICATION FAILED TO START` report stay; other runs become counted `… N lines omitted` markers, or one `… N lines omitted (<block header>)` line when nothing is kept. Interim handling until the Spring log filter is wired in.
+- **`STANDARD_OUT` / `STANDARD_ERROR` blocks** (testLogging) — two passes in `compact_test_output`. `filter_spring_log` first (banner, INFO, condition report → markers; WARN/ERROR rewritten; stacks folded). Then WARN/ERROR logs, whitelist lines, exceptions and the `APPLICATION FAILED TO START` report stay, and every other run — including `SpringLogFilter`'s own markers, merged — becomes one `… N lines omitted (kinds)` marker (`output` for lines this pass dropped). A MockMvc `print()` dump collapses whole as `MockMvc print`, except a non-`null` resolved exception (header and `Type`). A block with nothing kept becomes one `… N lines omitted (<block header>)` line, so passing tests stay one line each.
+- **`bootRun` / `bootTestRun`** — streamed through `BootRunFilter` (the application may run until stopped): Gradle's task lines, `* Try:` hints and daemon/deprecation notes are dropped with the blank lines after them, everything else goes to `SpringLogFilter`, so the application's own prints and the `FAILURE:` / `* What went wrong:` / `BUILD …` lines pass through. Tee label `gradlew_bootrun`.
 - **Compiler output** — lines indented deeper than a javac diagnostic (source line, `^`, `symbol:`, `location:`) are kept as its context; Gradle's indented reprint under `* What went wrong:` collapses to `… N lines omitted (repeats the compiler output above)`, and the `* What went wrong:` paragraph is kept whole.
 - **Stream order** — the test summary and `BUILD FAILED` arrive on stderr, after `actionable tasks`; golden tests use that runner order.
 
 ## Shared Java components (fork-only)
 
-Added by the `java-filters` fork; not in upstream. `stack_trace.rs` and `project_info.rs` are wired into both `mvn_cmd.rs` and `gradlew_cmd.rs`. `spring_log.rs` is not wired yet and carries `#![allow(dead_code)]` until the change that connects it. `invariants.rs` is test-only. The full-output hint (last section) is already wired. Each file's `//!` header holds the full rule table; the sections below are the summary.
+Added by the `java-filters` fork; not in upstream. `stack_trace.rs` and `project_info.rs` are wired into both `mvn_cmd.rs` and `gradlew_cmd.rs`; `spring_log.rs` into `gradlew_cmd.rs` (Maven pending). `fold_all` has no production caller left and carries `#[allow(dead_code)]` for later processors. `invariants.rs` is test-only. The full-output hint (last section) is already wired. Each file's `//!` header holds the full rule table; the sections below are the summary.
 
 ### Stack-trace folding (`stack_trace.rs`)
 
