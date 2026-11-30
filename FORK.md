@@ -27,7 +27,8 @@
   5. 跑完整檢查。
 
   腳本不推送，也不合併回 `java-filters`。用法見腳本開頭的說明。
-- **合併前**：除了文字衝突，也要看腳本列出的「兩邊都改」檔案。上游重構共用函式時（例如 `src/core/arg_tokenizer.rs`），fork 的呼叫端可能編不過，或者行為改變。
+- **合併前**：除了文字衝突，也要看腳本列出的「兩邊都改」檔案。上游重構共用函式時，fork 的呼叫端可能編不過，或者行為改變。實例：v1.3.0 把 `tokenize_grammar` 改成吃 `Grammar` 常數（`b1cb395d`），文字上沒有衝突，但 fork 的 `gradlew_cmd.rs` 編不過，要照上游改 `mvn_cmd.rs` 的方式改寫，並用 `assert_takes_value_table` 核對選項表沒變。
+- **合併後**：重新安裝 `rtk`（`cargo install --path <repo> --locked`），`rtk --version` 應印出新的 `-java.1` 版本。
 
 ## fork 新增的檔案
 
@@ -49,7 +50,7 @@
 | 檔案 | fork 的改動 | 風險 |
 |---|---|---|
 | `src/cmds/jvm/mvn_cmd.rs` | 大改：失敗區塊與 trail 改用例外折疊（`PrefixedFolder`、`StderrTail`），並接上 `SpringLogFilter`（`compact_block_into`，含 MockMvc 收合）；`route()` 新增 `MvnRoute::SpringRun` 與 `SpringRunFilter`；過濾函式多了 `user_packages` 參數；刪除 `FRAMEWORK_FRAME_PREFIXES`／`is_framework_frame`／`fold_lines_into`；`RunOptions` 加 `.always_recall()` | **高** |
-| `src/cmds/jvm/gradlew_cmd.rs` | 大改：`detect_task`／`is_verbose` 改用 `tokenize_grammar`（新增 `GRADLE_DIALECT`／`gradle_takes_value`）；build 和 test 共用 `GradleOutputFilter`；`compact_test_output` 改成 Spring 過濾加 MockMvc 收合；新增 `GradlewTask::BootRun`／`BootRunFilter`；刪除 `is_framework_frame`；`DAEMON_LINE` 移到模組層 | **高**；也依賴 `arg_tokenizer.rs` |
+| `src/cmds/jvm/gradlew_cmd.rs` | 大改：`detect_task`／`is_verbose` 改用 `tokenize_grammar`（新增 `GRADLE_DIALECT` 與 `GRADLE_GRAMMAR`，選項表 `GRADLE_GLOBAL_FLAGS`／`GRADLE_TASK_FLAGS`）；build 和 test 共用 `GradleOutputFilter`；`compact_test_output` 改成 Spring 過濾加 MockMvc 收合；新增 `GradlewTask::BootRun`／`BootRunFilter`；刪除 `is_framework_frame`；`DAEMON_LINE` 移到模組層 | **高**；也依賴 `arg_tokenizer.rs` |
 | `src/core/runner.rs` | `RunOptions` 加 `always_recall` 欄位與方法；`run_captured_filter` 的 tee 分支、`RunMode::Streamed` 的完整輸出提示；新增 `print_with_recall`／`recall_output`／`shows_raw` 與測試模組 | 中 |
 | `src/discover/rules.rs` | gradle、mvn 規則的 pattern 與 `rewrite_prefixes` 認得 `.\gradlew.bat`、`.\mvnw.cmd` 等 4 種寫法；檔尾新增測試模組 | 中：上游常在 `RULES` 加規則 |
 | `src/hooks/init/claude.rs` | BeforeTool matcher 改用新常數 `CLAUDE_REWRITE_MATCHER`（讓 PowerShell 工具也被攔截）；既有測試 fixture 改用常數 | 中 |
