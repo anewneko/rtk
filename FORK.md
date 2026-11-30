@@ -15,6 +15,15 @@
 - 設定 `RTK_PLUGIN_SOURCE` 指向本機的 repo，改用路徑依賴。
 - 修改 `dep_line`，組 tag 時去掉 `-java.N`。
 
+## 安裝與升級
+
+fork 版用 `cargo install --path <repo> --locked` 裝在 `~\.cargo\bin`。RTK 沒有自動更新，也沒有更新提示，所以不會被官方版悄悄換掉。只有手動執行官方的安裝命令時，才會換成官方版：
+
+- `cargo install --git https://github.com/rtk-ai/rtk rtk`：直接覆蓋 `~\.cargo\bin\rtk.exe`。
+- `winget install rtk-ai.rtk`、brew、`install.sh`：裝在別的路徑，實際用哪一個看 PATH 順序。目前沒有用 winget 裝 rtk，所以 `winget upgrade --all` 不會碰到它。
+
+懷疑被換掉時，執行 `rtk --version`，沒有 `-java.N` 就是官方版。
+
 ## 同步上游
 
 - **節奏**：上游每發布一個穩定 tag（`vX.Y.Z`），就把它 merge 進 `java-filters`。不跟 `develop`、`dev-*-rc.*` 和會移動的 `latest`。一次只跟一個 tag，多個 tag 待同步時從舊的開始。
