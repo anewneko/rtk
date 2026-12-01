@@ -18,7 +18,7 @@ use cmds::js::{
     bun_cmd, deno_cmd, lint_cmd, next_cmd, ng_cmd, npm_cmd, playwright_cmd, pnpm_cmd, prettier_cmd,
     prisma_cmd, tsc_cmd, vitest_cmd,
 };
-use cmds::jvm::{gradlew_cmd, mvn_cmd};
+use cmds::jvm::{gradlew_cmd, java_cmd, mvn_cmd};
 use cmds::php::{
     ecs_cmd, paratest_cmd, pest_cmd, php_cmd, phpstan_cmd, phpt_cmd, phpunit_cmd, pint_cmd,
 };
@@ -1060,6 +1060,14 @@ enum Commands {
     #[command(name = "mvnd")]
     Mvnd {
         /// Maven goals and arguments (e.g., clean install, -DskipTests test, -X)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Java launcher (fork): `java -jar` runs get the Spring Boot log filter, the rest pass through
+    #[command(name = "java")]
+    Java {
+        /// JVM options, `-jar <file>` and the application's arguments
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -3644,6 +3652,8 @@ fn run_cli() -> Result<i32> {
 
         Commands::Mvnd { args } => mvn_cmd::run_daemon(&args, cli.verbose)?,
 
+        Commands::Java { args } => java_cmd::run(&args, cli.verbose)?,
+
         Commands::HookAudit { since } => {
             hooks::hook_audit_cmd::run(since, cli.verbose)?;
             0
@@ -4100,6 +4110,7 @@ fn is_operational_command(cmd: &Commands) -> bool {
             | Commands::Gradlew { .. }
             | Commands::Mvn { .. }
             | Commands::Mvnd { .. }
+            | Commands::Java { .. }
             | Commands::Sbt { .. }
             | Commands::GolangciLint { .. }
             | Commands::Gt { .. }
@@ -4161,6 +4172,7 @@ mod tests {
             &["gradlew", "build"],
             &["mvn", "test"],
             &["mvnd", "test"],
+            &["java", "-jar", "app.jar"],
         ];
 
         for args in commands {
@@ -4725,6 +4737,7 @@ mod tests {
             "gradlew",
             "mvn",
             "mvnd",
+            "java",
             "sbt",
             "php",
             "phpunit",
