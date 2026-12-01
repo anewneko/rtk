@@ -50,8 +50,9 @@ fork 版用 `cargo install --path <repo> --locked` 裝在 `~\.cargo\bin`。RTK �
 | `src/cmds/jvm/spring_log.rs` | Spring Boot log 過濾 `SpringLogFilter` |
 | `src/cmds/jvm/mvn_deptree.rs` | `mvn dependency:tree` 過濾（只留第一層，深層收成標記）；共用 `mvn_cmd.rs` 的 `pub(super)` 函式 |
 | `src/cmds/jvm/gradle_report.rs` | Gradle 預設格式的測試失敗缺少訊息時，從 `build/test-results` 的 JUnit XML 補上（`TestReports`），用到既有相依 `quick-xml` |
+| `src/cmds/jvm/java_cmd.rs` | `rtk java`：`java [JVM 選項] -jar x.jar` 的串流過濾（看到 Spring Boot log 前原樣輸出，之後交給 `SpringLogFilter`）；stdin 繼承，所以自己呼叫 `stream::run_streaming`，複製了 runner 串流分支的收尾（含 `shows_raw`） |
 | `src/cmds/jvm/invariants.rs` | 不變式檢查，只在測試時編譯 |
-| `tests/fixtures/jvm_lab/` | 實驗專案產生的 fixture（含 `gradle_test_results/` 的 XML 報告），說明見該資料夾的 `README.md` |
+| `tests/fixtures/jvm_lab/` | 實驗專案產生的 fixture（含 `gradle_test_results/` 的 XML 報告與 `java_jar_*`），說明見該資料夾的 `README.md` |
 | `FORK.md` | 本檔 |
 
 ## fork 改過的上游檔案
@@ -63,9 +64,11 @@ fork 版用 `cargo install --path <repo> --locked` 裝在 `~\.cargo\bin`。RTK �
 | `src/cmds/jvm/mvn_cmd.rs` | 大改：失敗區塊與 trail 改用例外折疊（`PrefixedFolder`、`StderrTail`），並接上 `SpringLogFilter`（`compact_block_into`，含 MockMvc 收合）；`route()` 新增 `MvnRoute::SpringRun`（`SpringRunFilter`）與 `MvnRoute::DependencyTree`（`run_tool` 多一個分支）；12 項常數、函式與 `StderrTail` 改成 `pub(super)` 給 `mvn_deptree.rs` 用；過濾函式多了 `user_packages` 參數；刪除 `FRAMEWORK_FRAME_PREFIXES`／`is_framework_frame`／`fold_lines_into`；`RunOptions` 加 `.always_recall()` | **高** |
 | `src/cmds/jvm/gradlew_cmd.rs` | 大改：`detect_task`／`is_verbose` 改用 `tokenize_grammar`（新增 `GRADLE_DIALECT` 與 `GRADLE_GRAMMAR`，選項表 `GRADLE_GLOBAL_FLAGS`／`GRADLE_TASK_FLAGS`）；build 和 test 共用 `GradleOutputFilter`；`compact_test_output` 改成 Spring 過濾加 MockMvc 收合；新增 `GradlewTask::BootRun`／`BootRunFilter`；Test 分支先建 `TestReports`，過濾結果再經 `reports.enrich`；刪除 `is_framework_frame`；`DAEMON_LINE` 移到模組層 | **高**；也依賴 `arg_tokenizer.rs` |
 | `src/core/runner.rs` | `RunOptions` 加 `always_recall` 欄位與方法；`run_captured_filter` 的 tee 分支、`RunMode::Streamed` 的完整輸出提示；新增 `print_with_recall`／`recall_output`／`shows_raw` 與測試模組 | 中 |
-| `src/discover/rules.rs` | gradle、mvn 規則的 pattern 與 `rewrite_prefixes` 認得 `.\gradlew.bat`、`.\mvnw.cmd` 等 4 種寫法；mvn、mvnd 規則的 goal 清單加 `dependency:tree`、`spring-boot:run`／`test-run`（含完整 plugin 座標）；檔尾新增測試模組 | 中：上游常在 `RULES` 加規則 |
+| `src/discover/rules.rs` | gradle、mvn 規則的 pattern 與 `rewrite_prefixes` 認得 `.\gradlew.bat`、`.\mvnw.cmd` 等 4 種寫法；mvn、mvnd 規則的 goal 清單加 `dependency:tree`、`spring-boot:run`／`test-run`（含完整 plugin 座標）；`iptables` 與 `make` 之間新增 `rtk java` 規則；檔尾新增測試模組（含 `java_jar_runs_are_rewritten`、`other_java_forms_are_not_rewritten`） | 中：上游常在 `RULES` 加規則 |
+| `src/lib.rs` | `use` 加 `java_cmd`；`Commands::Java` 接在 `Mvnd` 後；`run` 的 match 加一個分支；`is_operational_command` 加 `Commands::Java`；測試 `test_hook_rewritten_commands_get_the_hook_integrity_check` 加 `java -jar app.jar`、`test_every_subcommand_is_classified` 的 `PASSTHROUGH` 加 `java` | 中：上游常加子命令 |
 | `src/hooks/init/claude.rs` | BeforeTool matcher 改用新常數 `CLAUDE_REWRITE_MATCHER`（讓 PowerShell 工具也被攔截）；既有測試 fixture 改用常數 | 中 |
-| `src/hooks/hook_cmd.rs` | 新增 `powershell_outside_scope`／`is_powershell_jvm_command`，在 `process_claude_payload` 開頭與 `run_claude` 的 `claude_pipeline::handle` 之前呼叫；新增測試（不在範圍內的例子用 `dependency:list`，因為 `dependency:tree` 會被改寫） | 中 |
+| `src/hooks/hook_cmd.rs` | 新增 `powershell_outside_scope`／`is_powershell_jvm_command`，在 `process_claude_payload` 開頭與 `run_claude` 的 `claude_pipeline::handle` 之前呼叫；新增測試（不在範圍內的例子用 `dependency:list`，因為 `dependency:tree` 會被改寫）；`JVM_RTK_COMMANDS` 加 `rtk java` 與測試 `powershell_java_jar_is_rewritten_alone` | 中 |
+| `src/filters/spring-boot.toml` | description 說明 `java -jar` 分支已由 `rtk java` 接手；`mvn\s+spring-boot:run` 加 `\b`。`java -jar` 分支保留，因為上游測試 `toml_filter.rs::test_spring_boot_match_command_requires_spring_named_jar` 直接驗這個 regex | 低 |
 | `src/hooks/constants.rs` | 新增 `CLAUDE_POWERSHELL_TOOL`、`CLAUDE_REWRITE_MATCHER`、engine 版 `claude_pre_matcher`；`CLAUDE_PRE_MATCHER` 只補註解（與 Codex 共用，不改值） | 低 |
 | `src/core/tee.rs` | 只新增 `always_recall_hint`／`always_recall_hint_with`、`RECALL_UNAVAILABLE` 與測試，原有函式未改 | 低 |
 | `src/discover/registry.rs` | 上游測試 `test_classify_mvn_plugin_goal_bypassed` 的命令從 `mvn dependency:tree` 改成 `mvn dependency:list`（前者現在會被改寫） | 低：上游改這個測試時要再換 |
@@ -83,6 +86,7 @@ fork 版用 `cargo install --path <repo> --locked` 裝在 `~\.cargo\bin`。RTK �
 
 - Maven（含 `mvnd` 與 wrapper）、Gradle（含 wrapper）的輸出過濾，規則見 `src/cmds/jvm/README.md`。有省略時一律附完整輸出提示：`[full output: rtk recall <hash> (N lines)]`；沒存下完整輸出時改附 `[full output not saved: recall store unavailable]`。
 - hook 會改寫 `mvn`／`mvnd`（含 wrapper 與前置選項）的 `dependency:tree`、`spring-boot:run`、`spring-boot:test-run`。上游只有 `src/filters/spring-boot.toml` 會改寫裸的 `mvn spring-boot:run`，其他寫法直接通過。
-- Claude Code 的 PowerShell 工具也會被 hook 改寫，只改寫單一的 mvn／gradle 命令。
+- 所有 `java [JVM 選項] -jar x.jar` 都被 hook 改寫成新子命令 `rtk java`（上游只改寫檔名含 `spring` 的 jar，並套 `spring-boot.toml`）。沒有 Spring Boot log 的程式輸出逐行等於原文；`-version`、`--help`、`--debug` 等原樣通過。`mvn spring-boot:runner` 不再被改寫。
+- Claude Code 的 PowerShell 工具也會被 hook 改寫，只改寫單一的 mvn／gradle／`java -jar` 命令。
 - `gradlew test`／`check` 失敗而且輸出缺少訊息時，會讀 `build/test-results` 的 XML 報告補上訊息。這時節省率可能低於上游要求的 20%（實驗專案 7.7%～18.8%），上限由 never-worse 守住。這是刻意的取捨：原文本身沒有這些訊息，不補的話代理只能重跑或讀 XML。
 - `rtk --version`、telemetry 和 hook 決策紀錄裡的版本號都帶 `-java.N`。
