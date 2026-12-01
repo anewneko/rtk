@@ -67,6 +67,8 @@ cd d:\Project\Proposals\java-fixture-lab
 
 位元組與行數都是 gzip 前的原始大小。換行符號是 CRLF 與 LF 混用（大多數行是 CRLF，但 Spring Boot banner 等少數行只有 LF），這是 Windows 上的實際輸出；`.gitattributes` 的 `tests/fixtures/** -text` 會保留原始位元組。
 
+**Gradle XML 測試報告**（WP-5G，G8）：`gradle_test_results/<single|multi|cause|context|startup>/TEST-*.xml` 共 8 個，是 `gradlew.bat test --tests com.example.lab.fail.<情境>.*` 寫出的 `build/test-results/test/TEST-*.xml`，2026-12-01 重跑擷取（每個先 `cleanTest`），去識別化規則同上。XML 是 LF 換行。`context` 的兩個檔含完整 Spring 啟動 log（`<system-out>`），約 110 KB。`capture.ps1` 不會產生這些檔，要手動從實驗專案的 `build/test-results/test/` 複製再去識別化。
+
 「缺口」欄是 WP-1B 以 v1.2.1 的 rtk 實際執行同一命令所重現的缺口，編號見提案第 3 節（G11～G13 為 WP-1B 新發現）；「—」表示過濾結果沒有缺口。v1.2.1 的 Gradle 處理器會把 `--tests` 的值當成 task 名稱，所以帶 `--tests com.example.lab…*` 的命令完全不過濾（G11）；「改判後」是把值改成 `…*Test`、讓它進入測試過濾器時觀察到的缺口。
 
 ### 實驗專案的關鍵設計
