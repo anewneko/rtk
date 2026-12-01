@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.lab.fail.multi.ShippingPlannerTest" tests="2" skipped="0" failures="1" errors="0" timestamp="2026-12-01T02:49:17.732Z" hostname="LAB-HOST" time="0.002">
+  <properties/>
+  <testcase name="taiwan()" classname="com.example.lab.fail.multi.ShippingPlannerTest" time="0.001"/>
+  <testcase name="korea()" classname="com.example.lab.fail.multi.ShippingPlannerTest" time="0.001">
+    <failure message="java.lang.IllegalStateException: no carrier configured for region KR" type="java.lang.IllegalStateException">java.lang.IllegalStateException: no carrier configured for region KR
+	at com.example.lab.shipping.ShippingPlanner.daysFor(ShippingPlanner.java:9)
+	at com.example.lab.fail.multi.ShippingPlannerTest.korea(ShippingPlannerTest.java:19)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+</failure>
+  </testcase>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

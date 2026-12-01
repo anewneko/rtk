@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.lab.fail.cause.DeepCauseTest" tests="1" skipped="0" failures="1" errors="0" timestamp="2026-12-01T02:49:20.668Z" hostname="LAB-HOST" time="0.085">
+  <properties/>
+  <testcase name="emptyPayloadIsRejectedGracefully()" classname="com.example.lab.fail.cause.DeepCauseTest" time="0.085">
+    <failure message="com.example.lab.order.OrderProcessingException: order #42 could not be placed" type="com.example.lab.order.OrderProcessingException">com.example.lab.order.OrderProcessingException: order #42 could not be placed
+	at app//com.example.lab.order.OrderService.placeOrder(OrderService.java:18)
+	at app//com.example.lab.fail.cause.DeepCauseTest.emptyPayloadIsRejectedGracefully(DeepCauseTest.java:17)
+	at java.base@21.0.9/java.lang.reflect.Method.invoke(Method.java:580)
+	at java.base@21.0.9/java.util.ArrayList.forEach(ArrayList.java:1596)
+	at java.base@21.0.9/java.util.ArrayList.forEach(ArrayList.java:1596)
+Caused by: java.lang.IllegalStateException: persisting order 42 failed
+	at com.example.lab.order.OrderService.persist(OrderService.java:27)
+	at com.example.lab.order.OrderService.placeOrder(OrderService.java:15)
+	... 4 more
+Caused by: java.io.UncheckedIOException: journal write failed
+	at com.example.lab.order.OrderRepository.save(OrderRepository.java:19)
+	at com.example.lab.order.OrderService.persist(OrderService.java:24)
+	... 5 more
+Caused by: java.io.IOException: append to order journal failed
+	... 7 more
+Caused by: com.example.lab.order.LabDataException: checksum mismatch for order 42: empty payload
+	at app//com.example.lab.order.OrderJournal.append(OrderJournal.java:7)
+	at app//com.example.lab.order.OrderRepository.save(OrderRepository.java:16)
+	... 6 more
+</failure>
+  </testcase>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>
