@@ -13,10 +13,10 @@
 | JDK | Temurin 21.0.9 |
 | 平台 | Windows 11，`cmd /c "<命令> > 檔 2>&1"`（stdout＋stderr 合併，無 TTY，所以沒有 ANSI 色碼） |
 
-實驗專案放在 repo 外的 `d:\Project\Proposals\java-fixture-lab\`。重新產生：
+實驗專案放在 repo 外的 `d:\Project\rtk-java\java-fixture-lab\`。重新產生：
 
 ```powershell
-cd d:\Project\Proposals\java-fixture-lab
+cd d:\Project\rtk-java\java-fixture-lab
 .\capture.ps1 -OutDir <repo>\tests\fixtures\jvm_lab                 # 全部
 .\capture.ps1 -OutDir <repo>\tests\fixtures\jvm_lab -Only mvn_test_deep_cause
 ```
@@ -27,7 +27,7 @@ cd d:\Project\Proposals\java-fixture-lab
 - **語系**：以 `MAVEN_OPTS` 與 `gradle.properties` 固定為英文＋UTF-8。本機預設語系 zh-TW（MS950）實測輸出也是英文，因為 JDK 沒有 javac 的 zh_TW 翻譯。
 - **暖身**：擷取前先跑一次不擷取的建置，所以 fixture 裡沒有下載進度行。Gradle daemon 已啟動，所以沒有 `Starting a Gradle Daemon`。
 - **Gradle 測試**：每個情境前先跑不擷取的 `cleanTest`，否則成功的測試會被判定為 UP-TO-DATE。
-- **去識別化**：使用者家目錄改成 `C:\Users\dev`，使用者名稱改成 `dev`，電腦名稱改成 `LAB-HOST`（逐位元組取代）。專案路徑 `D:\Project\Proposals\java-fixture-lab` 保留原樣。
+- **去識別化**：使用者家目錄改成 `C:\Users\dev`，使用者名稱改成 `dev`，電腦名稱改成 `LAB-HOST`（逐位元組取代）。專案路徑保留原樣，所以 2026-12-01 之前擷取的 fixture 是舊路徑 `D:\Project\Proposals\java-fixture-lab`（資料夾後來改名為 `d:\Project\rtk-java`），測試要比對的是 fixture 內容本身，不必改。
 - **每次重跑都會不同的部分**：時間戳、PID、執行時間、`server.port=0` 隨機分配的連接埠。測試請勿比對這些值。
 
 ## 情境
