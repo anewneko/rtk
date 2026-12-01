@@ -1,0 +1,22 @@
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::               (v3.5.16)
+
+2026-12-01T13:46:33.093+08:00  INFO 23928 --- [lab] [           main] com.example.lab.LabApplication           : Starting LabApplication v0.0.1-SNAPSHOT using Java 21.0.9 with PID 23928 (D:\Project\Proposals\java-fixture-lab\target\lab-0.0.1-SNAPSHOT.jar started by dev in D:\Project\Proposals\java-fixture-lab)
+2026-12-01T13:46:33.096+08:00  INFO 23928 --- [lab] [           main] com.example.lab.LabApplication           : The following 1 profile is active: "oneshot"
+2026-12-01T13:46:33.897+08:00  INFO 23928 --- [lab] [           main] o.s.b.w.embedded.tomcat.TomcatWebServer  : Tomcat initialized with port 0 (http)
+2026-12-01T13:46:33.910+08:00  INFO 23928 --- [lab] [           main] o.apache.catalina.core.StandardService   : Starting service [Tomcat]
+2026-12-01T13:46:33.910+08:00  INFO 23928 --- [lab] [           main] o.apache.catalina.core.StandardEngine    : Starting Servlet engine: [Apache Tomcat/10.1.55]
+2026-12-01T13:46:33.943+08:00  INFO 23928 --- [lab] [           main] o.a.c.c.C.[Tomcat].[localhost].[/]       : Initializing Spring embedded WebApplicationContext
+2026-12-01T13:46:33.944+08:00  INFO 23928 --- [lab] [           main] w.s.c.ServletWebServerApplicationContext : Root WebApplicationContext: initialization completed in 813 ms
+2026-12-01T13:46:34.249+08:00  INFO 23928 --- [lab] [           main] o.s.b.w.embedded.tomcat.TomcatWebServer  : Tomcat started on port 62410 (http) with context path '/'
+2026-12-01T13:46:34.266+08:00  INFO 23928 --- [lab] [           main] com.example.lab.LabApplication           : Started LabApplication in 1.5 seconds (process running for 1.83)
+2026-12-01T13:46:34.270+08:00  WARN 23928 --- [lab] [           main] com.example.lab.startup.OneShotRunner    : lab: oneshot profile active, shutting down after startup
+2026-12-01T13:46:34.276+08:00  INFO 23928 --- [lab] [           main] o.s.b.w.e.tomcat.GracefulShutdown        : Commencing graceful shutdown. Waiting for active requests to complete
+2026-12-01T13:46:34.289+08:00  INFO 23928 --- [lab] [tomcat-shutdown] o.s.b.w.e.tomcat.GracefulShutdown        : Graceful shutdown complete
