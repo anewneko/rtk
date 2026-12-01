@@ -7,6 +7,7 @@ Filters for JVM-based build tools.
 | `gradlew_cmd.rs` | `./gradlew`, `gradlew.bat`, `gradle` | Build / Test / ConnectedTest / Lint / Dependencies / BootRun — streaming line filter + passthrough |
 | `mvn_cmd.rs`     | `mvn`, `./mvnw`, `mvnw.cmd`, `mvnd`  | Test / Compile / Package / SpringRun / DependencyTree / Passthrough — buffered single-pass filter per phase, streaming for SpringRun |
 | `gradle_report.rs` (fork) | called by `gradlew_cmd.rs` | Test mode only — fills in failure messages from the JUnit XML reports |
+| `java_cmd.rs` (fork) | `java … -jar <file>.jar` | Jar / Passthrough — streaming Spring Boot log filter for jar runs |
 
 ## Maven (`mvn_cmd.rs`)
 
@@ -47,7 +48,7 @@ Token-savings tests run inline as part of `cargo test --all`. The `mvn` fixtures
 
 ### Integrity-check whitelist
 
-`Commands::Aws`, `Commands::Psql`, `Commands::Wc`, `Commands::Mypy`, `Commands::Gradlew`, `Commands::Mvn`, and `Commands::Mvnd` are included in `is_operational_command` in `src/lib.rs` because hook rewrites invoke them as RTK subcommands. The whitelist is intentionally opt-in: a newly added rewritten command must be listed or it will not receive the runtime SHA-256 hook-integrity check.
+`Commands::Aws`, `Commands::Psql`, `Commands::Wc`, `Commands::Mypy`, `Commands::Gradlew`, `Commands::Mvn`, `Commands::Mvnd`, and `Commands::Java` (fork) are included in `is_operational_command` in `src/lib.rs` because hook rewrites invoke them as RTK subcommands. The whitelist is intentionally opt-in: a newly added rewritten command must be listed or it will not receive the runtime SHA-256 hook-integrity check.
 
 ## Gradle (`gradlew_cmd.rs`)
 
@@ -63,9 +64,18 @@ Fork changes:
 - **Compiler output** — lines indented deeper than a javac diagnostic (source line, `^`, `symbol:`, `location:`) are kept as its context; Gradle's indented reprint under `* What went wrong:` collapses to `… N lines omitted (repeats the compiler output above)`, and the `* What went wrong:` paragraph is kept whole.
 - **Stream order** — the test summary and `BUILD FAILED` arrive on stderr, after `actionable tasks`; golden tests use that runner order.
 
+## `java -jar` (`java_cmd.rs`, fork)
+
+Upstream has no `java` command; `rtk java -jar` used to fall back to `spring-boot.toml`, which only matched `*spring*.jar` and dropped every frame (G2) and the failure analysis report (G5). The hook now rewrites every `java [JVM options] -jar <file>` — any jar name, `java.exe` too, JVM options as `-…` words or value-taking options with their value (`-cp x`, `--add-opens x`) — to `rtk java`, also from Claude Code's PowerShell tool (single command only, as for Maven/Gradle). Not rewritten: a main class, source file, `@argfile` or `-m` before `-jar`, a pipeline stage, an output redirect.
+
+- **Routing** — `JAVA_GRAMMAR` (`CommonsCli`: one word after `-` or `--`; value-taking and info options in two tables, checked by `assert_takes_value_table`) reads the tokens up to the jar; past the jar every argument is the application's. Passthrough: no `-jar` before the first positional, `-m`/`--module`, a `--`; `-version`, `--version`, `-help`, `--help`, `-h`, `-?`, `-X`, `--help-extra`, `-fullversion`, `--list-modules`, `--describe-module`, `--validate-modules`; the application's own `--help`/`-h`/`--version`/`-version`; Spring Boot's debug mode (`--debug`, `--trace`, `-Ddebug`, `-Dtrace`).
+- **`JavaJarFilter`** — every line is shown as printed until Spring Boot shows itself: a Spring Boot log line, or a banner closed by `:: Spring Boot ::` (held up to 12 lines, then given back). From there on everything goes through `SpringLogFilter` — banner, INFO and condition report become markers, WARN/ERROR rewritten, stacks folded with the user's frames, `APPLICATION FAILED TO START` whole — and blank lines ahead of the Spring output are dropped. A jar that never prints a Spring Boot log comes out verbatim, so it gets no hint and non-Spring tools are unaffected. No MockMvc collapse (applications do not print MockMvc dumps).
+- **Runner** — runs the child with `stream::run_streaming` directly, with **inherited stdin**: `runner::run_streamed` closes it, and any jar may read stdin. The hint (`tee::always_recall_hint`, label `java_jar`) and tracking follow the runner's streamed branch; the exit code is passed through.
+- **`spring-boot.toml`** — its `java -jar` branch is inert now (Clap routes `rtk java` first and the hook rewrites every `java -jar`); it is left in place because the upstream regex test in `src/core/toml_filter.rs` pins it. `mvn spring-boot:run` got a `\b`, so `mvn spring-boot:runner` no longer matches.
+
 ## Shared Java components (fork-only)
 
-Added by the `java-filters` fork; not in upstream. `stack_trace.rs` and `project_info.rs` are wired into both `mvn_cmd.rs` and `gradlew_cmd.rs`; so is `spring_log.rs`. The MockMvc `print()` collapse lives in both callers (not in `spring_log.rs`), with the same rule; change both together. `fold_all` has no production caller left and carries `#[allow(dead_code)]` for later processors. `invariants.rs` is test-only. `gradle_report.rs` is Gradle-only (see the Gradle section). The full-output hint (last section) is already wired. Each file's `//!` header holds the full rule table; the sections below are the summary.
+Added by the `java-filters` fork; not in upstream. `stack_trace.rs` and `project_info.rs` are wired into both `mvn_cmd.rs` and `gradlew_cmd.rs`; so is `spring_log.rs` (also used by `java_cmd.rs`). The MockMvc `print()` collapse lives in both callers (not in `spring_log.rs`), with the same rule; change both together. `fold_all` has no production caller left and carries `#[allow(dead_code)]` for later processors. `invariants.rs` is test-only. `gradle_report.rs` is Gradle-only (see the Gradle section). The full-output hint (last section) is already wired. Each file's `//!` header holds the full rule table; the sections below are the summary.
 
 ### Stack-trace folding (`stack_trace.rs`)
 
@@ -110,7 +120,7 @@ The checker deliberately re-parses exceptions instead of reusing `stack_trace.rs
 
 ### Full-output hint (`RunOptions::always_recall`)
 
-Upstream stores raw output for `rtk recall` only on failure (and only above 500 bytes), so a successful `mvn` / `gradlew` run that was shortened leaves the agent no way back. Every `RunOptions` built in `mvn_cmd.rs` / `gradlew_cmd.rs` calls `.always_recall()`, which changes that for these commands only (the logic lives in `src/core/runner.rs` and `src/core/tee.rs`; other commands keep upstream behaviour):
+Upstream stores raw output for `rtk recall` only on failure (and only above 500 bytes), so a successful `mvn` / `gradlew` run that was shortened leaves the agent no way back. Every `RunOptions` built in `mvn_cmd.rs` / `gradlew_cmd.rs` calls `.always_recall()` (`java_cmd.rs` calls `tee::always_recall_hint` itself, with the same rules), which changes that for these commands only (the logic lives in `src/core/runner.rs` and `src/core/tee.rs`; other commands keep upstream behaviour):
 
 - **Something left out** → the raw output is stored, success or failure, and the output ends with `[full output: rtk recall <hash> (N lines)]` (tee mode: `[full output: <path> (N lines)]`). No 500-byte floor.
 - **Shown in full** → nothing stored, no hint. "In full" means the same multiset of lines as the raw output, ignoring CRLF and order (a streamed filter sees stdout and stderr interleaved).
