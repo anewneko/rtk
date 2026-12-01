@@ -27,7 +27,7 @@ fork 版用 `cargo install --path <repo> --locked` 裝在 `~\.cargo\bin`。RTK �
 
 2026-12-01 決定停止同步，最後一次同步是上游 `v1.3.0`。本機 repo 已經移除 `upstream` remote，只留 `origin`（`anewneko/rtk`）。
 
-如果之後要恢復同步：先 `git remote add upstream https://github.com/rtk-ai/rtk.git`，再用 repo 外的 `d:\Project\Proposals\rtk-java-filters\scripts\sync-upstream.ps1`。腳本會一次 merge 一個上游的 `v*` tag，處理版本那一行的衝突，並列出兩邊都改過的檔案，用法見腳本開頭的說明。下面兩張表就是當時的衝突熱點。要注意的是，文字上沒有衝突，不代表一定編得過：v1.3.0 改了 `tokenize_grammar` 的參數（`b1cb395d`），fork 的 `gradlew_cmd.rs` 就因此編不過。
+如果之後要恢復同步：先 `git remote add upstream https://github.com/rtk-ai/rtk.git`，再一次 merge 一個上游的 `v*` tag（用 merge，不用 rebase），把 `Cargo.toml`／`Cargo.lock` 的版本改成 `<新版本>-java.1`，並檢查兩邊都改過的檔案。下面兩張表就是當時的衝突熱點。原本的同步腳本已經隨結案刪除。要注意的是，文字上沒有衝突，不代表一定編得過：v1.3.0 改了 `tokenize_grammar` 的參數（`b1cb395d`），fork 的 `gradlew_cmd.rs` 就因此編不過。
 
 ## fork 新增的檔案
 
