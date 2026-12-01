@@ -2292,7 +2292,9 @@ mod tests {
             r".\mvnw.cmd test 2>&1 | Select-Object -Last 40"
         ));
         assert!(!is_powershell_jvm_command(r".\mvnw.cmd test |"));
-        assert!(!is_powershell_jvm_command(r".\mvnw.cmd dependency:tree"));
+        assert!(!is_powershell_jvm_command(r".\mvnw.cmd dependency:list"));
+        // Fork (G6): a plugin goal with an `rtk mvn` filter is in scope.
+        assert!(is_powershell_jvm_command(r".\mvnw.cmd dependency:tree"));
     }
 
     #[test]

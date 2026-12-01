@@ -7194,7 +7194,7 @@ mod tests {
     #[test]
     fn test_classify_mvn_plugin_goal_bypassed() {
         assert!(!matches!(
-            classify_command("mvn dependency:tree"),
+            classify_command("mvn dependency:list"),
             Classification::Supported {
                 rtk_equivalent: "rtk mvn",
                 ..

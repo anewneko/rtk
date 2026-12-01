@@ -934,7 +934,9 @@ pub const RULES: &[RtkRule] = &[
     },
     RtkRule {
         // `.\mvnw.cmd` / `.\mvnw` are the PowerShell spellings (fork, D9).
-        pattern: r"^(?:\.\\mvnw\.cmd|\.\\mvnw|\./mvnw|mvnw\.cmd|mvnw|mvn)\b(?:\s+\S+)*?\s+(compile|test|integration-test|package|install|verify|deploy)\b",
+        // Fork (G6, G7): `dependency:tree` and `spring-boot:run` / `test-run`, also by
+        // their full plugin coordinates — `rtk mvn` has filters for both.
+        pattern: r"^(?:\.\\mvnw\.cmd|\.\\mvnw|\./mvnw|mvnw\.cmd|mvnw|mvn)\b(?:\s+\S+)*?\s+(compile|test|integration-test|package|install|verify|deploy|(?:dependency|org\.apache\.maven\.plugins:maven-dependency-plugin):(?:\S+:)?tree|(?:spring-boot|org\.springframework\.boot:spring-boot-maven-plugin):(?:\S+:)?(?:run|test-run))\b",
         rtk_cmd: "rtk mvn",
         pipeline_safety: PipelineSafety::ProducerOnly,
         rewrite_prefixes: &[
@@ -957,7 +959,8 @@ pub const RULES: &[RtkRule] = &[
         // `mvnw.cmd` handling — `^mvnd\b` alone matches the `.` boundary in
         // `mvnd.cmd` but can't then reach `\s+(compile|...)`, so it silently
         // fails to classify the command at all.
-        pattern: r"^(?:mvnd\.cmd|mvnd)\b(?:\s+\S+)*?\s+(compile|test|integration-test|package|install|verify|deploy)\b",
+        // Same goal list as the mvn rule above (fork: G6, G7).
+        pattern: r"^(?:mvnd\.cmd|mvnd)\b(?:\s+\S+)*?\s+(compile|test|integration-test|package|install|verify|deploy|(?:dependency|org\.apache\.maven\.plugins:maven-dependency-plugin):(?:\S+:)?tree|(?:spring-boot|org\.springframework\.boot:spring-boot-maven-plugin):(?:\S+:)?(?:run|test-run))\b",
         rtk_cmd: "rtk mvnd",
         rewrite_prefixes: &["mvnd.cmd", "mvnd"],
         category: "Build",
@@ -1250,6 +1253,57 @@ mod tests {
             ("gradle build", "rtk gradlew build"),
         ] {
             assert_eq!(rewrite(cmd).as_deref(), Some(want), "{cmd}");
+        }
+    }
+
+    /// Fork (G6, G7): the plugin goals `rtk mvn` filters are rewritten in every
+    /// wrapper spelling and with options before them, not only as bare
+    /// `mvn spring-boot:run` (which `spring-boot.toml` already caught).
+    #[test]
+    fn maven_plugin_goals_with_filters_are_rewritten() {
+        for wrapper in [
+            "mvn",
+            "./mvnw",
+            r".\mvnw.cmd",
+            r".\mvnw",
+            "mvnw.cmd",
+            "mvnw",
+        ] {
+            for goals in [
+                "dependency:tree",
+                "dependency:tree -Dverbose",
+                "-q dependency:tree",
+                "-pl core dependency:3.8.1:tree",
+                "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:tree",
+                "spring-boot:run",
+                "-q spring-boot:run",
+                "-Dspring-boot.run.profiles=dev spring-boot:run",
+                "spring-boot:test-run",
+                "org.springframework.boot:spring-boot-maven-plugin:run",
+            ] {
+                let cmd = format!("{wrapper} {goals}");
+                assert_eq!(
+                    rewrite(&cmd).as_deref(),
+                    Some(format!("rtk mvn {goals}").as_str()),
+                    "{cmd}"
+                );
+            }
+        }
+        for (cmd, want) in [
+            ("mvnd dependency:tree", "rtk mvnd dependency:tree"),
+            ("mvnd.cmd -q spring-boot:run", "rtk mvnd -q spring-boot:run"),
+        ] {
+            assert_eq!(rewrite(cmd).as_deref(), Some(want), "{cmd}");
+        }
+        // Other plugin goals still have no filter and stay as typed. (`mvn
+        // spring-boot:runner` itself is caught by `spring-boot.toml`'s prefix match.)
+        for cmd in [
+            "mvn dependency:list",
+            "mvn spring-boot:build-image",
+            "./mvnw spring-boot:runner",
+            "./mvnw versions:display-dependency-updates",
+        ] {
+            assert_eq!(rewrite(cmd), None, "{cmd}");
         }
     }
 
