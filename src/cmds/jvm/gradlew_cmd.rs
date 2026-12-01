@@ -2,7 +2,8 @@ use super::project_info::{UserPackages, detect_user_packages};
 use super::spring_log::{SpringLogFilter, filter_spring_log};
 use super::stack_trace::{FoldOptions, StackTraceFolder};
 use crate::core::arg_tokenizer::{
-    DashDashRole, Dialect, Token, TokenKind, ValueSpec, before_dashdash, tokenize_grammar,
+    DashDashRole, Dialect, Flag, Grammar, Token, TokenKind, ValueSpec, before_dashdash,
+    tokenize_grammar,
 };
 use crate::core::runner::{self, RunOptions};
 use crate::core::shell::display_args;
@@ -90,61 +91,55 @@ const GRADLE_DIALECT: Dialect = Dialect {
     ..Dialect::Posix
 };
 
-/// Value-taking options. Global ones are transcribed from `gradlew --help` (8.14.3); task
-/// options are per task and not listed there, so the common ones are added by hand. A
-/// value-taking task option missing here makes its value look like a task name, which at
-/// worst routes the run to `Other` (unfiltered passthrough).
-fn gradle_takes_value(kind: TokenKind, name: &str) -> Option<ValueSpec> {
-    let takes = match kind {
-        TokenKind::Short => matches!(
-            name,
-            "b" | "c" | "D" | "F" | "g" | "I" | "M" | "P" | "p" | "x"
-        ),
-        TokenKind::Long => matches!(
-            name,
-            // global options
-            "build-file"
-                | "settings-file"
-                | "configuration-cache-problems"
-                | "console"
-                | "system-prop"
-                | "dependency-verification"
-                | "gradle-user-home"
-                | "init-script"
-                | "include-build"
-                | "write-verification-metadata"
-                | "max-workers"
-                | "project-prop"
-                | "project-dir"
-                | "priority"
-                | "project-cache-dir"
-                | "update-locks"
-                | "warning-mode"
-                | "exclude-task"
-                // task options: test, dependencies/dependencyInsight, bootRun/run, help, tasks, init, wrapper
-                | "tests"
-                | "configuration"
-                | "dependency"
-                | "args"
-                | "task"
-                | "group"
-                | "type"
-                | "dsl"
-                | "package"
-                | "project-name"
-                | "test-framework"
-                | "gradle-version"
-                | "distribution-type"
-                | "gradle-distribution-url"
-                | "gradle-distribution-sha256-sum"
-        ),
-        TokenKind::Positional | TokenKind::DashDash => false,
-    };
-    takes.then(ValueSpec::value)
-}
+/// Value-taking global options, transcribed from `gradlew --help` (8.14.3).
+const GRADLE_GLOBAL_FLAGS: &[Flag] = &[
+    Flag::pair("b", "build-file").takes(ValueSpec::value()),
+    Flag::pair("c", "settings-file").takes(ValueSpec::value()),
+    Flag::long("configuration-cache-problems").takes(ValueSpec::value()),
+    Flag::long("console").takes(ValueSpec::value()),
+    Flag::pair("D", "system-prop").takes(ValueSpec::value()),
+    Flag::pair("F", "dependency-verification").takes(ValueSpec::value()),
+    Flag::pair("g", "gradle-user-home").takes(ValueSpec::value()),
+    Flag::pair("I", "init-script").takes(ValueSpec::value()),
+    Flag::long("include-build").takes(ValueSpec::value()),
+    Flag::pair("M", "write-verification-metadata").takes(ValueSpec::value()),
+    Flag::long("max-workers").takes(ValueSpec::value()),
+    Flag::pair("P", "project-prop").takes(ValueSpec::value()),
+    Flag::pair("p", "project-dir").takes(ValueSpec::value()),
+    Flag::long("priority").takes(ValueSpec::value()),
+    Flag::long("project-cache-dir").takes(ValueSpec::value()),
+    Flag::long("update-locks").takes(ValueSpec::value()),
+    Flag::long("warning-mode").takes(ValueSpec::value()),
+    Flag::pair("x", "exclude-task").takes(ValueSpec::value()),
+];
+
+/// Value-taking task options (test, dependencies/dependencyInsight, bootRun/run, help, tasks,
+/// init, wrapper). They are per task and not listed by `--help`, so the common ones are added
+/// by hand. A value-taking task option missing here makes its value look like a task name,
+/// which at worst routes the run to `Other` (unfiltered passthrough).
+const GRADLE_TASK_FLAGS: &[Flag] = &[
+    Flag::long("tests").takes(ValueSpec::value()),
+    Flag::long("configuration").takes(ValueSpec::value()),
+    Flag::long("dependency").takes(ValueSpec::value()),
+    Flag::long("args").takes(ValueSpec::value()),
+    Flag::long("task").takes(ValueSpec::value()),
+    Flag::long("group").takes(ValueSpec::value()),
+    Flag::long("type").takes(ValueSpec::value()),
+    Flag::long("dsl").takes(ValueSpec::value()),
+    Flag::long("package").takes(ValueSpec::value()),
+    Flag::long("project-name").takes(ValueSpec::value()),
+    Flag::long("test-framework").takes(ValueSpec::value()),
+    Flag::long("gradle-version").takes(ValueSpec::value()),
+    Flag::long("distribution-type").takes(ValueSpec::value()),
+    Flag::long("gradle-distribution-url").takes(ValueSpec::value()),
+    Flag::long("gradle-distribution-sha256-sum").takes(ValueSpec::value()),
+];
+
+const GRADLE_GRAMMAR: Grammar =
+    Grammar::new(GRADLE_DIALECT, &[GRADLE_GLOBAL_FLAGS, GRADLE_TASK_FLAGS]);
 
 fn gradle_tokens(args: &[String]) -> Vec<Token<'_>> {
-    tokenize_grammar(args, &gradle_takes_value, GRADLE_DIALECT)
+    tokenize_grammar(args, &GRADLE_GRAMMAR)
 }
 
 /// `--stacktrace`/`--info`/`--debug`/`--full-stacktrace` (or `-s`/`-i`/`-d`/`-S`) mean the
@@ -1119,9 +1114,65 @@ fn filter_dependencies(output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::arg_tokenizer::assert_takes_value_table;
 
     fn count_tokens(text: &str) -> usize {
         text.split_whitespace().count()
+    }
+
+    /// The same value-taking names, per token kind, as the `gradle_takes_value` table this
+    /// grammar replaced when the fork moved to upstream v1.3.0's `Grammar`.
+    #[test]
+    fn test_gradle_grammar_matches_its_table() {
+        assert_takes_value_table(
+            &GRADLE_GRAMMAR,
+            &[
+                (
+                    TokenKind::Short,
+                    &["b", "c", "D", "F", "g", "I", "M", "P", "p", "x"],
+                    Some(ValueSpec::value()),
+                ),
+                (
+                    TokenKind::Long,
+                    &[
+                        "build-file",
+                        "settings-file",
+                        "configuration-cache-problems",
+                        "console",
+                        "system-prop",
+                        "dependency-verification",
+                        "gradle-user-home",
+                        "init-script",
+                        "include-build",
+                        "write-verification-metadata",
+                        "max-workers",
+                        "project-prop",
+                        "project-dir",
+                        "priority",
+                        "project-cache-dir",
+                        "update-locks",
+                        "warning-mode",
+                        "exclude-task",
+                        "tests",
+                        "configuration",
+                        "dependency",
+                        "args",
+                        "task",
+                        "group",
+                        "type",
+                        "dsl",
+                        "package",
+                        "project-name",
+                        "test-framework",
+                        "gradle-version",
+                        "distribution-type",
+                        "gradle-distribution-url",
+                        "gradle-distribution-sha256-sum",
+                    ],
+                    Some(ValueSpec::value()),
+                ),
+            ],
+        );
     }
 
     // ── TASK DETECTION ────────────────────────────────────────────────────────
