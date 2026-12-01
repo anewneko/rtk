@@ -1,13 +1,12 @@
 # FORK.md：`anewneko/rtk` 與上游的差異
 
-這是 [rtk-ai/rtk](https://github.com/rtk-ai/rtk) 的長期維護 fork，加上 Java（Maven、Gradle、Spring Boot）輸出的過濾規則。整合分支是 `java-filters`，不以回饋上游為目標。本檔說明 fork 和上游差在哪裡、怎麼同步，以及同步時哪些檔案容易衝突。
+這是 [rtk-ai/rtk](https://github.com/rtk-ai/rtk) 的 fork，以上游 `v1.3.0` 為基底，加上 Java（Maven、Gradle、Spring Boot）輸出的過濾規則。整合分支是 `java-filters`，不以回饋上游為目標。**2026-12-01 起不再同步上游**，只在 `anewneko/rtk` 上維護。本檔說明 fork 和上游 `v1.3.0` 差在哪裡。
 
 ## 版本號
 
-`Cargo.toml` 的 `[package] version` 格式是 `<上游版本>-java.<N>`，例如 `1.2.1-java.1`，表示以上游 `v1.2.1` 為基底的 fork 版。`rtk --version` 會印出這個版本號，用來分辨 fork 版和官方版。
+`Cargo.toml` 的 `[package] version` 格式是 `<上游版本>-java.<N>`，目前是 `1.3.0-java.1`，表示以上游 `v1.3.0` 為基底的 fork 版。`rtk --version` 會印出這個版本號，用來分辨 fork 版和官方版。
 
-- 每次同步到新的上游 tag，版本改成 `<新 tag 的版本>-java.1`。同步腳本會自動改，見下一節。
-- 兩次同步之間，如果裝了新的 fork 版、而且需要和舊版區分，`N` 才加 1。
+- 不再同步上游，所以前段固定為 `1.3.0`。裝了新的 fork 版、而且需要和舊版區分時，把 `N` 加 1。
 - 只改 `rtk` 這個套件。`engine`、`text`、`plugin` 的版本和 `.release-please-manifest.json` 都跟上游一致。
 
 **加了後綴的副作用**：`rtk plugins` 編外掛時，會到 `rtk-ai/rtk` 抓 tag `v<版本>`（`src/core/plugins_cmd.rs` 的 `dep_line`）。fork 版會去找 `v1.2.1-java.1` 這種不存在的 tag，外掛編不起來。目前沒有使用外掛，所以刻意不修。真的要用時，有兩種做法：
@@ -24,24 +23,15 @@ fork 版用 `cargo install --path <repo> --locked` 裝在 `~\.cargo\bin`。RTK �
 
 懷疑被換掉時，執行 `rtk --version`，沒有 `-java.N` 就是官方版。
 
-## 同步上游
+## 上游同步（已停止）
 
-- **節奏**：上游每發布一個穩定 tag（`vX.Y.Z`），就把它 merge 進 `java-filters`。不跟 `develop`、`dev-*-rc.*` 和會移動的 `latest`。一次只跟一個 tag，多個 tag 待同步時從舊的開始。
-- **方式**：用 merge，不用 rebase。fork 的分支歷史保留原樣，上游的 commit 透過 merge 進來。
-- **腳本**：`d:\Project\Proposals\rtk-java-filters\scripts\sync-upstream.ps1`（repo 外）。它會做這些事：
-  1. 只抓上游的 `v*` tag。
-  2. 從 `java-filters` 開出 `sync/<tag>` 分支和 worktree。
-  3. 執行 merge，並自動處理 `Cargo.toml`／`Cargo.lock` 版本那一行的衝突。
-  4. 列出其他衝突，以及「fork 改過、上游這次也改了」的檔案。
-  5. 跑完整檢查。
+2026-12-01 決定停止同步，最後一次同步是上游 `v1.3.0`。本機 repo 已經移除 `upstream` remote，只留 `origin`（`anewneko/rtk`）。
 
-  腳本不推送，也不合併回 `java-filters`。用法見腳本開頭的說明。
-- **合併前**：除了文字衝突，也要看腳本列出的「兩邊都改」檔案。上游重構共用函式時，fork 的呼叫端可能編不過，或者行為改變。實例：v1.3.0 把 `tokenize_grammar` 改成吃 `Grammar` 常數（`b1cb395d`），文字上沒有衝突，但 fork 的 `gradlew_cmd.rs` 編不過，要照上游改 `mvn_cmd.rs` 的方式改寫，並用 `assert_takes_value_table` 核對選項表沒變。
-- **合併後**：重新安裝 `rtk`（`cargo install --path <repo> --locked`），`rtk --version` 應印出新的 `-java.1` 版本。
+如果之後要恢復同步：先 `git remote add upstream https://github.com/rtk-ai/rtk.git`，再用 repo 外的 `d:\Project\Proposals\rtk-java-filters\scripts\sync-upstream.ps1`。腳本會一次 merge 一個上游的 `v*` tag，處理版本那一行的衝突，並列出兩邊都改過的檔案，用法見腳本開頭的說明。下面兩張表就是當時的衝突熱點。要注意的是，文字上沒有衝突，不代表一定編得過：v1.3.0 改了 `tokenize_grammar` 的參數（`b1cb395d`），fork 的 `gradlew_cmd.rs` 就因此編不過。
 
 ## fork 新增的檔案
 
-這些檔案上游沒有，同步時不會有文字衝突。但它們呼叫的上游 API 改了的話，會出現編譯錯誤。
+這些檔案上游沒有。
 
 | 檔案 | 內容 |
 |---|---|
@@ -57,7 +47,7 @@ fork 版用 `cargo install --path <repo> --locked` 裝在 `~\.cargo\bin`。RTK �
 
 ## fork 改過的上游檔案
 
-同步時的衝突熱點，依衝突風險排列。
+依恢復同步時的衝突風險排列。
 
 | 檔案 | fork 的改動 | 風險 |
 |---|---|---|
