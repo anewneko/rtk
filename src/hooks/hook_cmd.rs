@@ -706,7 +706,7 @@ fn pre_tool_use_rewrite_output(
 /// The rewrite path splits commands by POSIX shell grammar. PowerShell's
 /// grammar differs (backtick escapes, `$(...)` / `@(...)` subexpressions, the
 /// `&` call operator, `;` and `|` passing objects), so a PowerShell command is
-/// rewritten only when it is one JVM build command — optionally piped into
+/// rewritten only when it is one JVM command (Maven, Gradle, `java -jar`) — optionally piped into
 /// commands no RTK rule claims. Anything else gets no response, and Claude
 /// Code runs it unchanged.
 fn powershell_outside_scope(v: &Value) -> bool {
@@ -729,7 +729,7 @@ fn powershell_outside_scope(v: &Value) -> bool {
 
 fn is_powershell_jvm_command(cmd: &str) -> bool {
     use crate::discover::registry::{Classification, classify_command};
-    const JVM_RTK_COMMANDS: &[&str] = &["rtk mvn", "rtk mvnd", "rtk gradlew"];
+    const JVM_RTK_COMMANDS: &[&str] = &["rtk mvn", "rtk mvnd", "rtk gradlew", "rtk java"];
     if cmd.contains([';', '\n', '\r', '`']) || ["$(", "@(", "&&"].iter().any(|op| cmd.contains(op))
     {
         return false;
@@ -2278,6 +2278,38 @@ mod tests {
             r".\mvnw.cmd test -Dfoo=$(Get-Date)",
             "cmd /c mvnw.cmd test",
             ".\\mvnw.cmd test `\n  -Dfoo=bar",
+        ] {
+            assert!(
+                run_claude_inner(&powershell_input(cmd)).is_none(),
+                "{cmd} must pass through"
+            );
+        }
+    }
+
+    /// Fork (WP-5J): `java -jar` is in the PowerShell scope too, Windows paths
+    /// and JVM options kept as typed; the same single-command rule applies.
+    #[test]
+    fn powershell_java_jar_is_rewritten_alone() {
+        for (cmd, want) in [
+            (
+                r"java -jar target\lab-0.0.1-SNAPSHOT.jar --spring.profiles.active=oneshot",
+                r"rtk java -jar target\lab-0.0.1-SNAPSHOT.jar --spring.profiles.active=oneshot",
+            ),
+            (
+                r"java -Xmx512m -Dspring.profiles.active=dev -jar D:\apps\orders-2.3.1.jar",
+                r"rtk java -Xmx512m -Dspring.profiles.active=dev -jar D:\apps\orders-2.3.1.jar",
+            ),
+        ] {
+            let out = run_claude_inner(&powershell_input(cmd))
+                .unwrap_or_else(|| panic!("no rewrite for {cmd}"));
+            assert_eq!(rewritten_command(&out), want, "{cmd}");
+        }
+        for cmd in [
+            "java -version",
+            r"java -jar app.jar; git status",
+            r"& java -jar app.jar",
+            r"java -jar app.jar | grep Started",
+            "cmd /c java -jar app.jar",
         ] {
             assert!(
                 run_claude_inner(&powershell_input(cmd)).is_none(),

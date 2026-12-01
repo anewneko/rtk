@@ -1,6 +1,6 @@
 # jvm_lab：Java 過濾規則的真實輸出 fixture
 
-這裡的檔案都是實驗專案 `java-fixture-lab`（套件 `com.example.lab`，可公開）實際執行 Maven／Gradle 的原始輸出，用於 `src/cmds/jvm/` 各過濾器的 golden test、不變式檢查與節省率測試。
+這裡的檔案都是實驗專案 `java-fixture-lab`（套件 `com.example.lab`，可公開）實際執行 Maven／Gradle／`java -jar` 的原始輸出，用於 `src/cmds/jvm/` 各過濾器的 golden test、不變式檢查與節省率測試。
 
 ## 來源與環境
 
@@ -23,7 +23,7 @@ cd d:\Project\Proposals\java-fixture-lab
 
 ## 擷取規則
 
-- **檔名**：`<工具>_<情境>_raw.txt`，工具是 `mvn` 或 `gradlew`；超過 200 KB 的檔案以 gzip 存成 `*_raw.txt.gz`。
+- **檔名**：`<工具>_<情境>_raw.txt`，工具是 `mvn`、`gradlew` 或 `java_jar`；超過 200 KB 的檔案以 gzip 存成 `*_raw.txt.gz`。
 - **語系**：以 `MAVEN_OPTS` 與 `gradle.properties` 固定為英文＋UTF-8。本機預設語系 zh-TW（MS950）實測輸出也是英文，因為 JDK 沒有 javac 的 zh_TW 翻譯。
 - **暖身**：擷取前先跑一次不擷取的建置，所以 fixture 裡沒有下載進度行。Gradle daemon 已啟動，所以沒有 `Starting a Gradle Daemon`。
 - **Gradle 測試**：每個情境前先跑不擷取的 `cleanTest`，否則成功的測試會被判定為 UP-TO-DATE。
@@ -64,8 +64,13 @@ cd d:\Project\Proposals\java-fixture-lab
 | `gradlew_dependencies_raw.txt` | `gradlew.bat dependencies --configuration runtimeClasspath` | 0 | 6304 | 99 | 含 `->` 版本衝突與 `(*)` | G11 |
 | `gradlew_bootrun_ok_raw.txt` | `gradlew.bat bootRun --args=--spring.profiles.active=oneshot` | 0 | 2625 | 31 | 同 Maven 的 spring_boot_run_ok | G7 |
 | `gradlew_bootrun_fail_raw.txt` | `gradlew.bat bootRun --args=--spring.profiles.active=broken` | 1 | 3720 | 58 | 同 Maven 的 spring_boot_run_fail | G7 |
+| `java_jar_ok_raw.txt` | `java -jar target\lab-0.0.1-SNAPSHOT.jar --spring.profiles.active=oneshot` | 0 | 2415 | 22 | 同 Maven 的 spring_boot_run_ok，只有應用程式的輸出 | G7 |
+| `java_jar_fail_raw.txt` | `java -jar target\lab-0.0.1-SNAPSHOT.jar --spring.profiles.active=broken` | 1 | 3140 | 37 | `APPLICATION FAILED TO START` → `Description:` → `Action:` | G5、G7 |
+| `java_jar_init_fail_raw.txt` | `java -jar target\lab-0.0.1-SNAPSHOT.jar --spring.profiles.active=broken-init` | 1 | 9444 | 74 | `Application run failed` 與完整 stack，4 層鏈底為 `LabConfigException` | G2、G7 |
 
 位元組與行數都是 gzip 前的原始大小。換行符號是 CRLF 與 LF 混用（大多數行是 CRLF，但 Spring Boot banner 等少數行只有 LF），這是 Windows 上的實際輸出；`.gitattributes` 的 `tests/fixtures/** -text` 會保留原始位元組。
+
+**`java -jar`**（WP-5J）：2026-12-01 擷取。jar 是 `mvnw.cmd package -DskipTests` 產生的預設檔名（`capture.ps1` 選到 `java_jar_*` 時會先打包，不擷取）；`java` 取自 `-JavaHome` 的 `bin`。
 
 **Gradle XML 測試報告**（WP-5G，G8）：`gradle_test_results/<single|multi|cause|context|startup>/TEST-*.xml` 共 8 個，是 `gradlew.bat test --tests com.example.lab.fail.<情境>.*` 寫出的 `build/test-results/test/TEST-*.xml`，2026-12-01 重跑擷取（每個先 `cleanTest`），去識別化規則同上。XML 是 LF 換行。`context` 的兩個檔含完整 Spring 啟動 log（`<system-out>`），約 110 KB。`capture.ps1` 不會產生這些檔，要手動從實驗專案的 `build/test-results/test/` 複製再去識別化。
 

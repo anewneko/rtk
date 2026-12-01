@@ -907,6 +907,19 @@ pub const RULES: &[RtkRule] = &[
         ..RtkRule::DEFAULT
     },
     RtkRule {
+        // Fork (G7, WP-5J): every `java [JVM options] -jar <file>`, whatever the
+        // jar is called. A JVM option is a `-…` word, or one of the launcher's
+        // value-taking options with its value; a main class or `@argfile` before
+        // `-jar` means it is not a jar run. `rtk java` filters only Spring Boot
+        // logs and passes `-version`, `--help` and other output through.
+        pattern: r"^(?:java\.exe|java)(?:\s+(?:(?:-cp|-classpath|--class-path|-p|--module-path|--upgrade-module-path|--add-modules|--enable-native-access|--add-reads|--add-exports|--add-opens|--limit-modules|--patch-module)\s+\S+|-\S+))*?\s+-jar\s+\S",
+        rtk_cmd: "rtk java",
+        rewrite_prefixes: &["java.exe", "java"],
+        category: "Build",
+        savings_pct: 70.0,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
         pattern: r"^make\b",
         rtk_cmd: "rtk make",
         rewrite_prefixes: &["make"],
@@ -1304,13 +1317,65 @@ mod tests {
         ] {
             assert_eq!(rewrite(cmd).as_deref(), Some(want), "{cmd}");
         }
-        // Other plugin goals still have no filter and stay as typed. (`mvn
-        // spring-boot:runner` itself is caught by `spring-boot.toml`'s prefix match.)
+        // Other plugin goals still have no filter and stay as typed.
         for cmd in [
             "mvn dependency:list",
             "mvn spring-boot:build-image",
             "./mvnw spring-boot:runner",
+            "mvn spring-boot:runner",
             "./mvnw versions:display-dependency-updates",
+        ] {
+            assert_eq!(rewrite(cmd), None, "{cmd}");
+        }
+    }
+
+    /// Fork (G7, WP-5J): every `java -jar`, not only `*spring*.jar` (which
+    /// `spring-boot.toml` caught), with JVM options before `-jar` and Windows
+    /// paths kept exactly as typed.
+    #[test]
+    fn java_jar_runs_are_rewritten() {
+        for args in [
+            "-jar target/lab-0.0.1-SNAPSHOT.jar",
+            r"-jar target\lab-0.0.1-SNAPSHOT.jar --spring.profiles.active=broken",
+            r"-jar D:\apps\orders\orders-2.3.1.jar",
+            "-jar build/libs/my-spring-app.jar",
+            "-Xmx512m -Dspring.profiles.active=dev -XX:+UseG1GC -jar app.jar --server.port=0",
+            "-javaagent:agent.jar -jar app.jar",
+            "-cp extra.jar -jar app.jar",
+            "--add-opens java.base/java.lang=ALL-UNNAMED -jar app.jar",
+        ] {
+            for java in ["java", "java.exe"] {
+                let cmd = format!("{java} {args}");
+                assert_eq!(
+                    rewrite(&cmd).as_deref(),
+                    Some(format!("rtk java {args}").as_str()),
+                    "{cmd}"
+                );
+            }
+        }
+        assert_eq!(
+            rewrite("JAVA_TOOL_OPTIONS=-Xmx1g java -jar app.jar").as_deref(),
+            Some("JAVA_TOOL_OPTIONS=-Xmx1g rtk java -jar app.jar")
+        );
+    }
+
+    /// Other `java` forms run no jar and stay as typed: a main class or a source
+    /// file, an `@argfile` or `-m` before `-jar`, a lone `-version`. So does a
+    /// program merely named like it.
+    #[test]
+    fn other_java_forms_are_not_rewritten() {
+        for cmd in [
+            "java -version",
+            "java --help",
+            "java -cp app.jar com.example.Main",
+            "java -cp app.jar com.example.Main -jar other.jar",
+            "java Main.java",
+            "java @options.txt -jar app.jar",
+            "java -m com.example/com.example.Main -jar app.jar",
+            "java -jar",
+            "javac -d out Main.java",
+            "javaw -jar app.jar",
+            "jar -tf app.jar",
         ] {
             assert_eq!(rewrite(cmd), None, "{cmd}");
         }
