@@ -276,11 +276,13 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
         }
         GradlewTask::Test => {
             let pkgs = user_packages();
+            // G8: the default format prints no failure message; the XML reports have it.
+            let reports = super::gradle_report::TestReports::new(&gradle_tokens(args));
             runner::run_filtered(
                 cmd,
                 tool,
                 &args_display,
-                |out| filter_test(out, &pkgs),
+                |out| reports.enrich(out, filter_test(out, &pkgs), fold_options(&pkgs)),
                 RunOptions::with_tee("gradlew_test").always_recall(),
             )
         }

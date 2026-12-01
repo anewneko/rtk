@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.lab.fail.multi.SkuParserTest" tests="2" skipped="0" failures="1" errors="0" timestamp="2026-12-01T02:49:17.841Z" hostname="LAB-HOST" time="0.006">
+  <properties/>
+  <testcase name="unknownAlias()" classname="com.example.lab.fail.multi.SkuParserTest" time="0.004">
+    <failure message="java.lang.NullPointerException: Cannot invoke &quot;String.toUpperCase()&quot; because &quot;resolved&quot; is null" type="java.lang.NullPointerException">java.lang.NullPointerException: Cannot invoke &quot;String.toUpperCase()&quot; because &quot;resolved&quot; is null
+	at com.example.lab.parsing.SkuParser.normalize(SkuParser.java:15)
+	at com.example.lab.fail.multi.SkuParserTest.unknownAlias(SkuParserTest.java:20)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+</failure>
+  </testcase>
+  <testcase name="knownAlias()" classname="com.example.lab.fail.multi.SkuParserTest" time="0.001"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.lab.fail.context.GreetingRegressionTest" tests="1" skipped="0" failures="1" errors="0" timestamp="2026-12-01T02:49:25.366Z" hostname="LAB-HOST" time="0.593">
+  <properties/>
+  <testcase name="greetingIsInformal()" classname="com.example.lab.fail.context.GreetingRegressionTest" time="0.593">
+    <failure message="java.lang.AssertionError: Response content expected:&lt;Hi, Lab&gt; but was:&lt;Hello, Lab&gt;" type="java.lang.AssertionError">java.lang.AssertionError: Response content expected:&lt;Hi, Lab&gt; but was:&lt;Hello, Lab&gt;
+	at org.springframework.test.util.AssertionErrors.fail(AssertionErrors.java:61)
+	at org.springframework.test.util.AssertionErrors.assertEquals(AssertionErrors.java:128)
+	at org.springframework.test.web.servlet.result.ContentResultMatchers.lambda$string$4(ContentResultMatchers.java:148)
+	at org.springframework.test.web.servlet.MockMvc$1.andExpect(MockMvc.java:214)
+	at com.example.lab.fail.context.GreetingRegressionTest.greetingIsInformal(GreetingRegressionTest.java:23)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+</failure>
+  </testcase>
+  <system-out><![CDATA[
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::               (v3.5.16)
+
+2026-12-01T10:49:24.926+08:00  INFO 32596 --- [lab] [    Test worker] c.e.l.f.context.GreetingRegressionTest   : Starting GreetingRegressionTest using Java 21.0.9 with PID 32596 (started by dev in D:\Project\Proposals\java-fixture-lab)
+2026-12-01T10:49:24.927+08:00  INFO 32596 --- [lab] [    Test worker] c.e.l.f.context.GreetingRegressionTest   : No active profile set, falling back to 1 default profile: "default"
+2026-12-01T10:49:25.336+08:00  INFO 32596 --- [lab] [    Test worker] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-01T10:49:25.336+08:00  INFO 32596 --- [lab] [    Test worker] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-01T10:49:25.337+08:00  INFO 32596 --- [lab] [    Test worker] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-01T10:49:25.355+08:00  INFO 32596 --- [lab] [    Test worker] c.e.l.f.context.GreetingRegressionTest   : Started GreetingRegressionTest in 0.445 seconds (process running for 2.404)
+
+MockHttpServletRequest:
+      HTTP Method = GET
+      Request URI = /greeting
+       Parameters = {name=[Lab]}
+          Headers = []
+             Body = null
+    Session Attrs = {}
+
+Handler:
+             Type = com.example.lab.greeting.GreetingController
+           Method = com.example.lab.greeting.GreetingController#greeting(String)
+
+Async:
+    Async started = false
+     Async result = null
+
+Resolved Exception:
+             Type = null
+
+ModelAndView:
+        View name = null
+             View = null
+            Model = null
+
+FlashMap:
+       Attributes = null
+
+MockHttpServletResponse:
+           Status = 200
+    Error message = null
+          Headers = [Content-Type:"text/plain;charset=UTF-8", Content-Length:"10"]
+     Content type = text/plain;charset=UTF-8
+             Body = Hello, Lab
+    Forwarded URL = null
+   Redirected URL = null
+          Cookies = []
+]]></system-out>
+  <system-err><![CDATA[Mockito is currently self-attaching to enable the inline-mock-maker. This will no longer work in future releases of the JDK. Please add Mockito as an agent to your build as described in Mockito's documentation: https://javadoc.io/doc/org.mockito/mockito-core/latest/org.mockito/org/mockito/Mockito.html#0.3
+WARNING: A Java agent has been loaded dynamically (C:\Users\dev\.gradle\caches\modules-2\files-2.1\net.bytebuddy\byte-buddy-agent\1.17.8\f09415827a71be7ed621c7bd02550678f28bc81c\byte-buddy-agent-1.17.8.jar)
+WARNING: If a serviceability tool is in use, please run with -XX:+EnableDynamicAgentLoading to hide this warning
+WARNING: If a serviceability tool is not in use, please run with -Djdk.instrument.traceUsage for more information
+WARNING: Dynamic loading of agents will be disallowed by default in a future release
+]]></system-err>
+</testsuite>

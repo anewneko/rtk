@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.lab.fail.multi.InventoryTest" tests="2" skipped="0" failures="1" errors="0" timestamp="2026-12-01T02:49:17.584Z" hostname="LAB-HOST" time="0.124">
+  <properties/>
+  <testcase name="cannotReserveMoreThanAvailable()" classname="com.example.lab.fail.multi.InventoryTest" time="0.122">
+    <failure message="org.opentest4j.AssertionFailedError: reserving 5 of 1 available units must be rejected ==&gt; expected: &lt;false&gt; but was: &lt;true&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: reserving 5 of 1 available units must be rejected ==&gt; expected: &lt;false&gt; but was: &lt;true&gt;
+	at app//org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+	at app//org.junit.jupiter.api.AssertionFailureBuilder.buildAndThrow(AssertionFailureBuilder.java:132)
+	at app//org.junit.jupiter.api.AssertFalse.failNotFalse(AssertFalse.java:63)
+	at app//org.junit.jupiter.api.AssertFalse.assertFalse(AssertFalse.java:36)
+	at app//org.junit.jupiter.api.Assertions.assertFalse(Assertions.java:239)
+	at app//com.example.lab.fail.multi.InventoryTest.cannotReserveMoreThanAvailable(InventoryTest.java:23)
+	at java.base@21.0.9/java.lang.reflect.Method.invoke(Method.java:580)
+	at java.base@21.0.9/java.util.ArrayList.forEach(ArrayList.java:1596)
+	at java.base@21.0.9/java.util.ArrayList.forEach(ArrayList.java:1596)
+</failure>
+  </testcase>
+  <testcase name="addAccumulates()" classname="com.example.lab.fail.multi.InventoryTest" time="0.001"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>
